@@ -1,6 +1,6 @@
 <template>
   <!-- Contenedor principal del componente ExcelGrid -->
-  <div class="excel-container" ref="containerRef" @click="handleGlobalClick">
+  <div class="excel-container" ref="containerRef" @click="handleGlobalClick" @keydown="handleContainerKeydown">
 
     <!-- BARRA DE HERRAMIENTAS SUPERIOR -->
     <div class="toolbar">
@@ -30,6 +30,17 @@
         <template v-if="isEditMode">
           <!-- Botón para agregar una nueva fila al final -->
           <button class="btn btn-blue btn-sm" @click="addRow">Fila</button>
+
+          <!-- Botón para duplicar las filas seleccionadas (una copia debajo de cada original) -->
+          <button
+            v-if="allowDuplicate"
+            class="btn btn-gray btn-sm"
+            @click="duplicateSelectedRows"
+            :disabled="duplicableSelectionCount === 0"
+            title="Copia cada fila seleccionada justo debajo. La copia es un registro nuevo: se guarda como alta, no sobreescribe el original."
+          >
+            Duplicar ({{ duplicableSelectionCount }})
+          </button>
 
           <!-- Botón para eliminar filas seleccionadas -->
           <!-- Se deshabilita si no hay filas seleccionadas -->
@@ -179,12 +190,13 @@
                 :class="{
                   'active': activeCell.r === visualIndex && activeCell.c === cIndex,
                   'selected': isSelected(visualIndex, cIndex),
-                  'read-only': !isEditMode || item.row.isSummary || cIndex === 0 || isFormulaLocked(cIndex),
+                  'read-only': !isEditMode || item.row.isSummary || isCellLocked(cIndex),
                   'formula-cell': isFormulaColumn(cIndex) && !item.row.isSummary,
                   'invalid-number': formulaInputs.has(cIndex) && !item.row.isSummary && isInvalidNumber(cell),
                   'out-of-series': !item.row.isSummary && isCellOutOfSeries(cIndex, cell),
                   'summary-cell': item.row.isSummary,
-                  'fill-target': isFillTarget(visualIndex, cIndex)
+                  'fill-target': isFillTarget(visualIndex, cIndex),
+                  'cell-wrap': columnsConfig[cIndex]?.wrap
                 }"
                 :title="cellTitle(cell, cIndex)"
                 :data-col-index="cIndex"
@@ -192,6 +204,7 @@
                 :colspan="item.row.isSummary && typeof cell === 'object' && cell !== null ? (cell.colspan || 1) : 1"
                 :rowspan="item.row.isSummary && typeof cell === 'object' && cell !== null ? (cell.rowspan || 1) : 1"
                 @mousedown="startSelection(visualIndex, cIndex)"
+                @dblclick="emit('cellDblClick', { index: item.originalIndex, colIndex: cIndex, row: item.row })"
                 @mouseover="updateSelection(visualIndex, cIndex)"
                 @focus="setActive(visualIndex, cIndex)"
                 @input="handleInput"
@@ -199,13 +212,16 @@
                 @keydown="handleKeydown($event, visualIndex, cIndex)"
                 @copy="handleCopy"
 
-                :contenteditable="isEditMode && cIndex !== 0 && !isColumnSelect(cIndex) && !isFormulaLocked(cIndex) && !item.row.isSummary"
+                :contenteditable="isEditMode && !isCellLocked(cIndex) && !isColumnSelect(cIndex) && !item.row.isSummary"
                 @blur="handleBlur($event, item.originalIndex, cIndex)"
               >
                 <!-- Renderizado Condicional: Select o Texto -->
                 <template v-if="isColumnSelect(cIndex) && !item.row.isSummary">
+                  <!-- Celda sin dato en una columna con hideEmptySelect: queda vacía, sin selector. -->
+                  <span v-if="isEmptySelectCell(cIndex, cell)" class="cell-sin-programar"></span>
+                  <!-- Una columna de desplegable marcada de solo lectura muestra la etiqueta, no el select. -->
                   <select
-                    v-if="isEditMode"
+                    v-else-if="isEditMode && !isColumnReadOnly(cIndex)"
                     :value="cell"
                     @change="updateCellSelect($event, item.originalIndex, cIndex)"
                     @paste.prevent="handlePaste($event, visualIndex, cIndex)"
@@ -345,7 +361,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onBeforeUnmount, reactive, watch, computed } from 'vue';
+import { ref, onMounted, onBeforeUnmount, reactive, watch, computed, nextTick } from 'vue';
 import { cellPassesSpec, compareCellText, resolveFilterSelection, sortFilterValues } from '../utils/gridFilterLogic';
 import { applyFormulas, formulaInputColumns, isInvalidNumber, normalizeNumberText } from '../utils/gridFormulas';
 import { isOutOfSeries, seriesMedian } from '../utils/gridValidation';
@@ -376,6 +392,13 @@ const props = defineProps({
   //  'all':  filtran todos los registros en el servidor (requiere serverSideFiltering y emite filterChange).
   // El orden ("Ordenar A a Z") sigue el mismo alcance: en 'page' ordena la página, en 'all' el servidor.
   filterScope: { type: String, default: 'page', validator: (v) => ['page', 'all'].includes(v) },
+  // Botón "Duplicar": copia cada fila seleccionada justo debajo, como registro NUEVO (columna 0 vacía).
+  // Se apaga en las vistas cuyas filas no son registros de una tabla, sino una matriz de celdas que
+  // apuntan a otros registros (el calendario semanal y el mensual: ver `_taskIds`).
+  // Por columna se puede pedir que la copia salga en blanco con `columnsConfig[c].duplicable = false`.
+  // Las columnas con `seriesCheck` (códigos de serie, p. ej. chemical_id) salen en blanco por defecto,
+  // para no crear dos registros con el mismo código; se fuerza la copia con `duplicable: true`.
+  allowDuplicate: { type: Boolean, default: true },
   // Orden por defecto de varios niveles, aplicado a las filas cargadas: [{ colIndex, direction }, ...].
   // Ej. Ensayos: Fecha ascendente y, dentro de cada fecha, Muestra ascendente. Si el usuario ordena por
   // una columna, esa pasa a ser el primer criterio y el orden por defecto queda como desempate.
@@ -383,7 +406,9 @@ const props = defineProps({
 });
 
 // --- EMITS ---
-const emit = defineEmits(['save', 'delete', 'pageChange', 'pageSizeChange', 'filterChange', 'sortChange', 'rowDblClick', 'rowSelect']);
+// cellDblClick agrega la columna al doble clic (rowDblClick sigue emitiéndose igual, no se corta la
+// propagación): una vista puede así abrir un modal solo cuando el doble clic fue en cierta columna.
+const emit = defineEmits(['save', 'delete', 'pageChange', 'pageSizeChange', 'filterChange', 'sortChange', 'rowDblClick', 'rowSelect', 'cellDblClick']);
 
 // --- MÉTODOS PAGINACIÓN ---
 const changePage = (newPage) => {
@@ -447,6 +472,18 @@ const getCellValueStr = (val) => {
 // --- COLUMNAS CALCULADAS (columnsConfig[col].formula, ver utils/gridFormulas.js) ---
 
 const isFormulaColumn = (colIndex) => Boolean(props.columnsConfig[colIndex]?.formula);
+// Columna que la vista marcó de solo lectura (columnsConfig[c].readOnly). Varias vistas ya lo
+// pasaban (la jerarquía de equipo en Tareas Programadas, los textos del calendario) pero la grilla
+// no lo miraba: al habilitar edición se podía escribir encima de un dato que no se guarda.
+const isColumnReadOnly = (colIndex) => Boolean(props.columnsConfig[colIndex]?.readOnly);
+// Celda que no se edita a mano, por cualquier motivo: el id, una calculada bloqueada o solo lectura.
+const isCellLocked = (colIndex) => colIndex === 0 || isFormulaLocked(colIndex) || isColumnReadOnly(colIndex);
+// Columna de desplegable que NO debe ofrecer el select en las celdas vacías
+// (columnsConfig[c].hideEmptySelect). En el calendario semanal, un día sin tarea programada no tiene
+// nada que marcar: el selector invitaba a elegir un estado que después no se guarda, porque el
+// guardado va por los ids de `_taskIds` y ahí no hay ninguno.
+const isEmptySelectCell = (colIndex, cell) =>
+    Boolean(props.columnsConfig[colIndex]?.hideEmptySelect) && getCellValueStr(cell).trim() === '';
 // Columnas que alimentan alguna fórmula: deben ser numéricas (se normalizan al pegar y se marcan si no lo son).
 const formulaInputs = computed(() => formulaInputColumns(props.columnsConfig));
 // Columna calculada que el usuario no puede editar (solo la fórmula escribe en ella).
@@ -472,12 +509,19 @@ const outOfSeriesCount = computed(() => {
   return count;
 });
 // Ayuda de la celda: tooltip propio, aviso de serie o descripción de la fórmula.
+// Si no hay nada de eso, se usa el propio contenido: las celdas recortan el texto que no entra
+// (`overflow: hidden; white-space: nowrap`), así que sin esto no había forma de leer una
+// descripción larga sin agrandar la columna.
 const cellTitle = (cell, colIndex) => {
+  if (isEmptySelectCell(colIndex, cell)) return 'Sin tarea programada';
   if (typeof cell === 'object' && cell !== null) return cell.tooltip || '';
   if (isCellOutOfSeries(colIndex, cell)) {
     return `Código fuera de la serie (los códigos cargados rondan ${Math.round(seriesMedians.value[colIndex])}). Revise si sobra o falta un dígito.`;
   }
-  return props.columnsConfig[colIndex]?.formula?.description || '';
+  const ayuda = props.columnsConfig[colIndex]?.formula?.description;
+  if (ayuda) return ayuda;
+  const texto = getCellValueStr(cell);
+  return texto.length > 0 ? texto : '';
 };
 
 // Punto único que se ejecuta tras cambiar una celda (escribir, pegar, desplegable, autoincremento):
@@ -859,6 +903,12 @@ const calculateAutoWidths = () => {
     context.font = '14px Inter, sans-serif';
 
     const newWidths = props.headers.map((header, colIndex) => {
+        // Ancho fijado por la vista (columnsConfig[c].width). Necesario en las columnas con wrap:
+        // el ancho automático se calcula por el texto más largo y una descripción se llevaría el
+        // tope de 400px, que es justo lo que no queremos.
+        const anchoFijado = props.columnsConfig[colIndex]?.width;
+        if (anchoFijado) return anchoFijado;
+
         let maxWidth = context.measureText(header).width + 50;
         const rowsToCheck = localGrid.value.slice(0, 50);
         rowsToCheck.forEach(row => {
@@ -962,7 +1012,8 @@ const handleBlur = (e, originalRowIndex, c) => {
 };
 
 const updateCell = (e, originalRowIndex, c) => {
-  if (isFormulaLocked(c)) return; // solo la fórmula escribe en esta columna
+  // Columna calculada (solo escribe la fórmula) o de solo lectura: no se toma lo del DOM.
+  if (isFormulaLocked(c) || isColumnReadOnly(c)) return;
   if (isEditMode.value) {
     localGrid.value[originalRowIndex][c] = getCleanCellText(e.target);
     afterCellChange(localGrid.value[originalRowIndex], c);
@@ -988,6 +1039,52 @@ const selectRow = (originalIndex, event) => {
     } else {
         selectedRowIndices.value.add(originalIndex);
     }
+};
+
+// --- DUPLICAR FILAS ---
+
+// Filas seleccionadas que se pueden duplicar (las de resumen no son registros).
+const duplicableSelectionCount = computed(() =>
+    Array.from(selectedRowIndices.value).filter(i => localGrid.value[i] && !localGrid.value[i].isSummary).length
+);
+
+// Arma la copia de una fila. Devuelve un array plano: las propiedades no enumerables que marcan
+// identidad (`_taskId`, `_taskIds`) y `isSummary` NO se copian a propósito, porque pertenecen al
+// registro original y no a la copia.
+const buildDuplicate = (row) => props.headers.map((_, col) => {
+    // La columna 0 es el id en base de todas las vistas: vacío significa "alta" al guardar. Si se
+    // copiara, la vista haría PUT y la copia pisaría el registro original en vez de crear uno nuevo.
+    if (col === 0) return '';
+    const config = props.columnsConfig[col];
+    if (config?.duplicable === false) return '';
+    if (config?.seriesCheck && config?.duplicable !== true) return ''; // código de serie: sin repetir
+    const cell = row[col];
+    return (typeof cell === 'object' && cell !== null) ? { ...cell } : cell;
+});
+
+const duplicateSelectedRows = () => {
+    // De mayor a menor: así cada inserción solo corre índices ya procesados.
+    const indices = Array.from(selectedRowIndices.value)
+        .filter(i => localGrid.value[i] && !localGrid.value[i].isSummary)
+        .sort((a, b) => b - a);
+    if (indices.length === 0) return;
+
+    indices.forEach(index => {
+        localGrid.value.splice(index + 1, 0, buildDuplicate(localGrid.value[index]));
+        rowHeights.value.splice(index + 1, 0, rowHeights.value[index] || DEFAULT_ROW_HEIGHT);
+
+        // viewOrder guarda índices de localGrid: insertar en el medio corre todos los posteriores.
+        // No se usa refreshView() porque reordenaría y la copia podría irse lejos del original (o
+        // quedar oculta si hay un filtro activo en la columna del id).
+        const position = viewOrder.value.indexOf(index);
+        viewOrder.value = viewOrder.value.map(i => (i > index ? i + 1 : i));
+        if (position >= 0) viewOrder.value.splice(position + 1, 0, index + 1);
+        else viewOrder.value.push(index + 1);
+    });
+
+    selectedRowIndices.value.clear();
+    cellVersions.value = {}; // los nonces son por posición y las posiciones se corrieron
+    renderVersion.value++;   // las celdas se redibujan desde el estado
 };
 
 const deleteSelectedRows = () => {
@@ -1035,6 +1132,13 @@ const isSelected = (r, c) => {
 
 const handleKeydown = (e, visualR, c) => {
   if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'v')) return;
+
+  // F2: entrar a editar la celda, con el cursor al final de lo que ya tiene (estilo Excel).
+  if (e.key === 'F2') {
+    e.preventDefault(); // también marca el evento para que el contenedor no lo vuelva a atender
+    startCellEdit(visualR, c);
+    return;
+  }
 
   // Atajo estilo Excel: Ctrl+D para autoincrementar serie (+1) hacia abajo
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
@@ -1109,7 +1213,7 @@ const canFillDownCell = (visualR, colIndex) => {
   const item = filteredGrid.value[visualR];
   if (!item || item.row.isSummary) return false;
   if (isColumnSelect(colIndex)) return false;
-  if (isFormulaLocked(colIndex)) return false;
+  if (isFormulaLocked(colIndex) || isColumnReadOnly(colIndex)) return false;
 
   // Si la columna está explícitamente deshabilitada para autoincrementar
   if (props.columnsConfig[colIndex]?.autoIncrementDown === false) {
@@ -1252,19 +1356,98 @@ const isFillTarget = (visualR, colIndex) => {
   return visualR > fillStart.value.r && visualR <= fillEnd.value.r;
 };
 
+// Elemento <td> de una celda visible. La columna '#' del modo edición corre los índices en uno.
+const cellElement = (visualR, c) => {
+  const tbody = tableRef.value?.querySelector('tbody') || document.querySelector('.excel-table tbody');
+  const targetRow = tbody?.children[visualR];
+  if (!targetRow) return null;
+  return targetRow.children[c + (isEditMode.value ? 1 : 0)] || null;
+};
+
 const focusCell = (visualR, c) => {
-  const table = document.querySelector('.excel-table tbody');
-  const targetRow = table.children[visualR];
-  if (targetRow) {
-      const targetCell = targetRow.children[c + (isEditMode.value ? 1 : 0)]; // Ajuste de índice
-      if (targetCell) {
-          const select = targetCell.querySelector('select');
-          if (select) select.focus();
-          else targetCell.focus();
-          setActive(visualR, c);
-          selection.value.start = { r: visualR, c }; selection.value.end = { r: visualR, c };
-      }
+  const targetCell = cellElement(visualR, c);
+  if (!targetCell) return;
+  const select = targetCell.querySelector('select');
+  if (select) select.focus();
+  else targetCell.focus();
+  setActive(visualR, c);
+  selection.value.start = { r: visualR, c }; selection.value.end = { r: visualR, c };
+};
+
+// ============================================================================
+// F2: ENTRAR A EDITAR LA CELDA ACTIVA (ESTILO EXCEL)
+// ============================================================================
+
+// Deja el cursor al final del texto de la celda. Se busca el último nodo de texto en vez de colapsar
+// sobre el contenido completo porque la celda activa también contiene el cuadrito de autollenado:
+// colapsar al final la dejaría con el cursor después de ese <span>.
+const placeCaretAtEnd = (element) => {
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (!sel || typeof document.createRange !== 'function') return;
+  const range = document.createRange();
+  // Se ignoran los nodos de texto vacíos que Vue deja alrededor de la interpolación: el cursor tiene
+  // que quedar al final del VALOR, no en un nodo vacío posterior.
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  let lastText = null;
+  let node;
+  while ((node = walker.nextNode())) {
+    if (node.data && node.data.trim() !== '') lastText = node;
   }
+  if (lastText) {
+    range.setStart(lastText, lastText.data.length);
+    range.collapse(true);
+  } else {
+    // Celda vacía: el cursor va al final del contenido (el cuadrito de autollenado ya está oculto).
+    range.selectNodeContents(element);
+    range.collapse(false);
+  }
+  sel.removeAllRanges();
+  sel.addRange(range);
+};
+
+// Celda editable a mano: ni la columna del id, ni una calculada bloqueada, ni una fila de resumen.
+const canEditCell = (visualR, c) => {
+  if (!isEditMode.value) return false;
+  if (visualR === null || visualR === undefined || c === null || c === undefined) return false;
+  if (isCellLocked(c)) return false;
+  const item = filteredGrid.value[visualR];
+  return Boolean(item) && !item.row.isSummary;
+};
+
+// Entra a editar la celda indicada: la enfoca y pone el cursor al final de lo que ya tiene, como F2
+// en Excel (al navegar con las flechas el navegador deja el cursor al principio, así que escribir
+// insertaba el texto nuevo delante del valor viejo).
+const startCellEdit = async (visualR, c) => {
+  if (!canEditCell(visualR, c)) return false;
+  const td = cellElement(visualR, c);
+  if (!td) return false;
+
+  setActive(visualR, c);
+  selection.value.start = { r: visualR, c }; selection.value.end = { r: visualR, c };
+
+  // En una columna con desplegable no hay texto que editar: se enfoca el select y el usuario abre la
+  // lista con Alt+Flecha abajo o escribiendo.
+  const select = td.querySelector('select');
+  if (select) { select.focus(); return true; }
+
+  td.focus();
+  isTyping.value = true; // oculta el cuadrito de autollenado antes de colocar el cursor
+  await nextTick();
+  placeCaretAtEnd(cellElement(visualR, c) || td);
+  return true;
+};
+
+// Entra a editar la celda activa (la que tiene el recuadro), si hay una.
+const startEditActiveCell = () => startCellEdit(activeCell.value.r, activeCell.value.c);
+
+// F2 cuando el foco no está en una celda (p. ej. después de hacer clic en el número de fila): la
+// celda activa sigue siendo la del recuadro. El F2 que ya atendió la celda llega aquí con
+// defaultPrevented y se ignora, así que no se procesa dos veces.
+const handleContainerKeydown = (e) => {
+  if (e.key !== 'F2' || e.defaultPrevented) return;
+  if (activeCell.value.r === null || activeCell.value.c === null) return;
+  e.preventDefault();
+  startEditActiveCell();
 };
 const setActive = (r, c) => {
   if (activeCell.value.r !== r || activeCell.value.c !== c) {
@@ -1336,7 +1519,10 @@ const handlePaste = (e, visualRowIndex, startCol) => {
     cells.forEach((cellData, cOffset) => {
       const targetCol = startCol + cOffset;
       // Las columnas calculadas no editables conservan su fórmula: el valor pegado se ignora.
-      if (targetCol < props.headers.length && !isFormulaLocked(targetCol)) {
+      // Una celda de un día sin tarea programada tampoco se llena pegando: no hay orden que marcar.
+      const sinProgramar = isEmptySelectCell(targetCol, localGrid.value[targetOriginalRow]?.[targetCol]);
+      if (targetCol < props.headers.length && !isFormulaLocked(targetCol)
+          && !isColumnReadOnly(targetCol) && !sinProgramar) {
         let valToPaste = cellData.trim();
         if (isColumnSelect(targetCol)) {
           const options = getColumnOptions(targetCol);
@@ -1411,7 +1597,7 @@ onBeforeUnmount(() => {
   clearTimeout(searchDebounce);
 });
 
-defineExpose({ clearFilters });
+defineExpose({ clearFilters, startEditActiveCell });
 </script>
 
 <style scoped>
@@ -1456,6 +1642,16 @@ defineExpose({ clearFilters });
 .excel-table thead tr th:first-child { z-index: 30; left: 0; top: 0; }
 .no-results { text-align: center; padding: 20px; color: #666; font-style: italic; }
 .cell { outline: none; cursor: cell; background: white; }
+/* Columnas con columnsConfig[c].wrap = true: el texto largo se reparte en varias líneas en lugar de
+   recortarse. El alto de la fila (inline, 25px) actúa como mínimo en una tabla, así que la fila
+   crece sola. Pensado para descripciones de tareas, que no entran en una línea. */
+.cell.cell-wrap {
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+  vertical-align: middle;
+}
 .cell.read-only { cursor: default; color: #333; }
 .cell:focus { border: 2px solid #3b82f6; z-index: 5; }
 .cell.selected { background-color: rgba(59, 130, 246, 0.15); }
@@ -1504,6 +1700,13 @@ defineExpose({ clearFilters });
   background-color: #6d28d9;
 }
 .cell-select { width: 100%; height: 100%; border: none; background: transparent; outline: none; cursor: pointer; }
+/* Celda de una columna con hideEmptySelect y sin dato: ni selector ni texto. El rayado tenue la
+   distingue de una celda con valor vacío que sí se puede completar. */
+.cell-sin-programar { display: block; width: 100%; height: 100%; }
+.cell:has(> .cell-sin-programar) {
+  cursor: default;
+  background-image: repeating-linear-gradient(45deg, #f8f9fa 0, #f8f9fa 6px, #f1f3f5 6px, #f1f3f5 12px);
+}
 .resizer { position: absolute; background: transparent; z-index: 25; }
 .resizer:hover, .resizer:active { background: #3b82f6; }
 .col-resizer { top: 0; right: 0; width: 5px; height: 100%; cursor: col-resize; }

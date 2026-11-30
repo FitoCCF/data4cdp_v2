@@ -1030,13 +1030,22 @@ No hizo falta tocar ni una línea de código: la vista semanal (`WeeklyTasksView
 En `/weeklytasks`, la fila "Actividades de Noche" baja y "Actividades Turno AB" sube en la misma
 cantidad; la columna Turno pasa de `N` a `DN`.
 
+### Aplicado y verificado
+Corrida con `APLICAR=1` el 30/11: **278 plantillas actualizadas** (DCS 275, Redes 3). Antes
+`B` 308 · `A` 91 · `AB` 51 · NULL 16; después **`AB` 329 · `A` 91 · `B` 30 · NULL 16**, con
+`siguen en noche: 30 (fuera del sistema Analizadores deberían ser 0, son 0)`.
+
+Los 30 que se quedaron en noche son los ids 112, 113, 118, 212, 213, 216, 312, 313, 318, 401, 403,
+412, 413, 416, 512, 513, 518, 601, 603, 612, 613, 616, 712, 713, 718, 801, 803, 812, 813, 816.
+
+El `UPDATE` de reversa con los 278 ids quedó guardado en
+**`qa/deshacer_turno_noche_20261130.sql`**, porque la salida de la consola se pierde con el scroll y
+es la única reversa válida: las otras 51 plantillas en `AB` ya estaban así de antes.
+
 ### Pendiente
-1. **Confirmar la salida de la corrida real**: no se revisó en esta sesión. Lo que tiene que decir es
-   `siguen en noche: 30 (fuera del sistema Analizadores deberían ser 0, son 0)` y, después del
-   cambio, `B` 30 · `AB` 329 · `A` 91 · NULL 16.
-2. **`TaskFormModal` solo conoce `A` / `B` / `AB`** (`:302-315`). Una plantilla en `N` o `DN` abre el
+1. **`TaskFormModal` solo conoce `A` / `B` / `AB`** (`:302-315`). Una plantilla en `N` o `DN` abre el
    modal sin ninguna opción marcada. Hoy no hay ninguna en esa notación, así que no molesta, pero el
    defecto existe desde antes de este cambio.
-3. **Queda sin verificar quién más lee `Task.turn`.** Si algo genera las órdenes de TaskP a partir de
+2. **Queda sin verificar quién más lee `Task.turn`.** Si algo genera las órdenes de TaskP a partir de
    la letra, pasar 278 plantillas a `AB` podría duplicar órdenes en la próxima generación. El cambio
    en sí no crea ni borra ninguna orden.

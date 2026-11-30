@@ -21,15 +21,20 @@ from django.utils import timezone
 from django_filters import rest_framework as django_filters
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import status, viewsets
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .grid_filters import GridFilterBackend, GridOrderingFilter, distinct_values
-from .services.taskp_status import EstadoInvalido, aplicar_cambios_estado
+from .services.correctivas import RangoDemasiadoLargo, sincronizar_instancias
+from .services.taskp_status import (
+    EstadoInvalido, aplicar_cambios_estado, deshabilitar_hermanas_pendientes,
+)
 from .models import (
     Area, Assay, AssaysPsi, Calendar, CorrectiveTask, Equipment, Estado, Plant,
-    Sample, System, Task, TaskCatalog, TaskP, User, UserP, q_estado_realizado,
+    Sample, System, Task, TaskCatalog, TaskP, User, UserP, estado_es_realizado,
+    q_estado_realizado,
 )
 from .serializers import (
     AreaSerializer, AssaySerializer, AssaysPsiSerializer, CalendarSerializer,
@@ -356,6 +361,22 @@ class TaskPViewSet(BaseViewSet):
             corrective_task__isnull=True
         )
 
+    def perform_update(self, serializer):
+        """Igual que la vista semanal: al pasar una correctiva a R, deshabilita sus días pendientes.
+
+        La vista semanal entra por `aplicar_cambios_estado`; la grilla de Tareas Programadas entra
+        por acá (PUT del serializer), así que la regla tiene que estar en los dos lados.
+        Se compara el estado anterior porque esa grilla guarda TODAS las filas de la página: sin
+        esto, cada guardado volvería a deshabilitar los días de una correctiva que ya estaba en R,
+        incluso los que alguien hubiera vuelto a poner en P a mano.
+        """
+        estado_anterior = serializer.instance.estado_id
+        tarea = serializer.save()
+        if tarea.estado_id == estado_anterior or not tarea.corrective_task_id:
+            return
+        if estado_es_realizado(tarea.estado.estado_nombre):
+            deshabilitar_hermanas_pendientes(tarea)
+
 
 class CorrectiveTaskFilter(django_filters.FilterSet):
     # Filtros que mapean los parámetros obsoletos 'year', 'week' y 'date' a 'creation_date'
@@ -374,6 +395,8 @@ class CorrectiveTaskFilter(django_filters.FilterSet):
             'root_cause': ['exact', 'in', 'icontains', 'isnull'],
             'equipment': ['exact', 'in', 'isnull'],
             'creation_date': ['exact', 'in', 'gte', 'lte', 'isnull'],
+            # Fecha de término: 'isnull' sirve para listar las correctivas abiertas.
+            'completion_date': ['exact', 'in', 'gte', 'lte', 'isnull'],
             'priority': ['exact', 'in', 'isnull'],
             'created_by_user': ['exact', 'in', 'isnull'],
             'turno': ['exact', 'in', 'icontains', 'isnull'],
@@ -387,7 +410,28 @@ class CorrectiveTaskViewSet(BaseViewSet):
     grid_extra_fields = ('task_catalog__name', 'equipment__area__plant__name', 'equipment__area__name',
                          'equipment__system__name', 'equipment__name')
     filterset_class = CorrectiveTaskFilter
-    ordering_fields = ['id', 'equipment', 'creation_date']
+    ordering_fields = ['id', 'equipment', 'creation_date', 'completion_date']
+
+    # Los calendarios leen works4cdp_taskp, así que una correctiva sin instancias es invisible para
+    # ellos. Antes no las creaba nadie (ni señal, ni comando, ni la pantalla de Tareas Programadas,
+    # que no permite elegir una correctiva): 51 correctivas quedaron fuera de los dos calendarios.
+    # Ahora, con la fecha de término, el rango de días es un dato del registro y se programa solo.
+    # Ver works4cdp.services.correctivas.sincronizar_instancias.
+
+    def perform_create(self, serializer):
+        correctiva = serializer.save()
+        self._programar(correctiva)
+
+    def perform_update(self, serializer):
+        correctiva = serializer.save()
+        self._programar(correctiva)
+
+    def _programar(self, correctiva):
+        try:
+            sincronizar_instancias(correctiva)
+        except RangoDemasiadoLargo as e:
+            # El parte ya se guardó; lo que no se puede es programar un rango absurdo.
+            raise DRFValidationError({'completion_date': [str(e)]})
 
 
 # ---------------------------------------------------------------------------
@@ -626,6 +670,37 @@ class AssaysPsiViewSet(BaseViewSet):
         'user': ['exact', 'in', 'isnull'],
     }
     ordering_fields = ['id', 'date', 'time', 'instance', 'turn', 'sample', 'user']
+
+    @action(detail=False, methods=['post'], url_path='sync-equipment')
+    def sync_equipment(self, request):
+        """POST /api/assayspsi/sync-equipment/ — trae los datos del analizador PSI a demanda.
+
+        Es el equivalente del botón de los Courier. Lee el servicio psi2dcs del equipo
+        (GET http://<ip>:8082/api/data, sin credenciales) y guarda los registros que falten.
+        Nunca pisa una fila existente: los pesos y el laboratorio los carga el operador.
+        """
+        equipment_id = request.data.get('equipment_id')
+        if not equipment_id:
+            return error_response("El parámetro equipment_id es requerido.", status.HTTP_400_BAD_REQUEST)
+
+        target_date, date_error = parse_iso_date(request.data.get('date'))
+        if date_error:
+            return error_response(date_error, status.HTTP_400_BAD_REQUEST)
+
+        try:
+            # Import local: evita cargar `requests` y el servicio al arrancar Django.
+            from .services.psi_syncer import PsiNoConfigurado, PsiSyncService
+            resultado = PsiSyncService.sync_equipment(equipment_id=int(equipment_id),
+                                                      target_date=target_date)
+            return Response(resultado, status=status.HTTP_200_OK)
+        except PsiNoConfigurado as exc:
+            return error_response(str(exc), status.HTTP_400_BAD_REQUEST)
+        except Exception as exc:
+            logger.exception("Error al sincronizar el PSI del equipo %s", equipment_id)
+            return error_response(
+                f"Error al sincronizar con el analizador PSI: {exc}",
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
 
 # ---------------------------------------------------------------------------

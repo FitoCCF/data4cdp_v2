@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gantt semanal — prototipo</title>
+<!--
+  PROTOTIPO DE SOLO LECTURA. No es parte de la aplicación: es un archivo suelto en public/, que el
+  dev server de Vite sirve tal cual. No modifica nada: solo hace GET a la API.
+
+  Abrir en:  http://localhost:5173/gantt-test.html
+
+  Lee /api/taskp/?date__gte=&date__lte=, que ya soporta rango de fechas, más los catálogos de
+  jerarquía (equipos, áreas, plantas, sistemas) para resolver planta/área/sistema de las
+  preventivas; las correctivas ya traen esos nombres en su objeto anidado.
+
+  Una FILA = una tarea padre (una correctiva, o una plantilla preventiva).
+    - Correctiva: barra continua, con un segmento por día y el color del estado de ese día.
+    - Preventiva: marcas sueltas, una por día, porque cada ocurrencia es independiente (se repite
+      por frecuencia) y una barra continua diría algo falso.
+-->
+<style>
+  :root {
+    --p: #fff3cd;   --p-b: #d9a406;   /* Pendiente */
+    --r: #d4edda;   --r-b: #2f8f4e;   /* Realizada */
+    --d: #e2e3e5;   --d-b: #9aa0a6;   /* Deshabilitada */
+    --otro: #e7f1ff; --otro-b: #4c7fd1;
+    --borde: #d1d5db;
+    --texto: #1f2937;
+    --tenue: #6b7280;
+    --fondo-grupo: #f3f4f6;
+    --corr: #0d6efd;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px;
+    font-family: Inter, "Segoe UI", system-ui, sans-serif;
+    font-size: 13px; color: var(--texto); background: #fafafa;
+  }
+  h1 { font-size: 1.1rem; margin: 0 0 2px; }
+  .aviso { color: var(--tenue); font-size: 0.78rem; margin: 0 0 14px; }
+
+  .controles {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;
+    background: #fff; border: 1px solid var(--borde); border-radius: 8px;
+    padding: 12px 14px; margin-bottom: 12px;
+  }
+  .campo { display: flex; flex-direction: column; gap: 4px; }
+  .campo label { font-size: 0.72rem; font-weight: 600; color: var(--tenue); text-transform: uppercase; letter-spacing: .04em; }
+  input[type=date], input[type=text] { padding: 6px 8px; border: 1px solid var(--borde); border-radius: 6px; font: inherit; }
+  button {
+    padding: 7px 14px; border: none; border-radius: 6px; font: inherit; font-weight: 600;
+    background: #2563eb; color: #fff; cursor: pointer;
+  }
+  button.gris { background: #e5e7eb; color: #374151; }
+  .checks { display: flex; gap: 14px; align-items: center; }
+  .checks label { display: flex; gap: 5px; align-items: center; font-weight: 500; cursor: pointer; }
+
+  .resumen { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  .chip {
+    font-size: 0.75rem; font-weight: 600; padding: 3px 10px; border-radius: 999px;
+    background: #e9ecef; color: #495057;
+  }
+  .chip.p { background: var(--p); color: #856404; }
+  .chip.r { background: var(--r); color: #155724; }
+  .chip.d { background: var(--d); color: #41464b; }
+  .chip.c { background: #cfe2ff; color: #084298; }
+
+  /* --- La grilla del Gantt: una columna de etiquetas + 1 por día --- */
+  .marco { background: #fff; border: 1px solid var(--borde); border-radius: 8px; overflow: auto; max-height: 78vh; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #eef0f2; }
+  thead th {
+    position: sticky; top: 0; z-index: 3; background: #f8f9fa;
+    font-size: 0.75rem; text-transform: uppercase; letter-spacing: .03em; color: var(--tenue);
+    padding: 7px 8px; border-bottom: 1px solid var(--borde);
+  }
+  thead th.dia { width: 11%; text-align: center; }
+  thead th.dia small { display: block; font-size: 0.78rem; text-transform: none; letter-spacing: 0; color: var(--texto); font-weight: 700; }
+  thead th.etq { text-align: left; left: 0; z-index: 4; min-width: 430px; }
+  thead tr.totales th { position: sticky; top: 46px; font-size: 0.7rem; background: #fff; border-bottom: 1px solid var(--borde); padding: 3px 8px; }
+
+  td.etq {
+    position: sticky; left: 0; background: #fff; z-index: 2;
+    padding: 5px 8px; min-width: 430px; max-width: 520px;
+  }
+  tr:hover td.etq, tr:hover td { background: #fcfdff; }
+  /* La etiqueta es la descripción de la tarea. Se limita a dos líneas para que una fila no crezca
+     sin control; el texto completo está en el tooltip de los segmentos. */
+  .titulo {
+    font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; overflow-wrap: anywhere; line-height: 1.25; max-height: 2.5em;
+  }
+  body.completa .titulo { -webkit-line-clamp: unset; display: block; max-height: none; }
+  .sub { color: var(--tenue); font-size: 0.74rem; display: block; margin-top: 1px; }
+  .corte { color: var(--tenue); font-weight: 400; }
+  tr.corr td.etq { border-left: 3px solid var(--corr); }
+  .tag-c { color: var(--corr); font-weight: 700; margin-right: 3px; }
+
+  tr.grupo td {
+    background: var(--fondo-grupo); font-weight: 700; font-size: 0.78rem;
+    padding: 5px 8px; cursor: pointer; position: sticky; left: 0;
+  }
+  tr.grupo .flecha { display: inline-block; width: 12px; color: var(--tenue); }
+  tr.grupo .cuenta { color: var(--tenue); font-weight: 600; margin-left: 6px; }
+
+  td.celda { padding: 0; height: 26px; text-align: center; vertical-align: middle; }
+  td.celda.finde { background: #fcfcfd; }
+
+  /* Segmento de barra (correctivas): los días consecutivos se unen */
+  .seg { height: 15px; margin: 0; border: 1px solid; border-left: none; border-right: none; }
+  .seg.ini { border-left: 1px solid; border-top-left-radius: 4px; border-bottom-left-radius: 4px; margin-left: 4px; }
+  .seg.fin { border-right: 1px solid; border-top-right-radius: 4px; border-bottom-right-radius: 4px; margin-right: 4px; }
+  /* Marca suelta (preventivas) */
+  .marca { width: 15px; height: 15px; border-radius: 3px; border: 1px solid; margin: 0 auto; }
+
+  .e-P { background: var(--p); border-color: var(--p-b); }
+  .e-R { background: var(--r); border-color: var(--r-b); }
+  .e-D { background: var(--d); border-color: var(--d-b); }
+  .e-otro { background: var(--otro); border-color: var(--otro-b); }
+  .reprog { outline: 2px dotted #b45309; outline-offset: 1px; }
+
+  .leyenda { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 12px; font-size: 0.78rem; color: var(--tenue); }
+  .leyenda span { display: flex; align-items: center; gap: 6px; }
+  .muestra { width: 22px; height: 12px; border: 1px solid; border-radius: 3px; display: inline-block; }
+  .estado-carga { padding: 24px; text-align: center; color: var(--tenue); }
+
+  @media print {
+    body { padding: 0; background: #fff; }
+    .controles, .leyenda { display: none; }
+    .marco { max-height: none; border: none; }
+    @page { size: A3 landscape; margin: 8mm; }
+  }
+</style>
+</head>
+<body>
+
+<h1>Gantt semanal de actividades</h1>
+<p class="aviso">
+  Prototipo de <strong>solo lectura</strong>: hace únicamente consultas GET a la API y no modifica
+  ningún dato. No es parte de la aplicación.
+</p>
+
+<div class="controles">
+  <div class="campo">
+    <label for="desde">Desde</label>
+    <input type="date" id="desde" value="2026-11-16">
+  </div>
+  <div class="campo">
+    <label for="hasta">Hasta</label>
+    <input type="date" id="hasta" value="2026-11-22">
+  </div>
+  <div class="campo">
+    <label for="buscar">Filtrar por equipo o tarea</label>
+    <input type="text" id="buscar" placeholder="ej. Controlador, Courier, Limpieza">
+  </div>
+  <div class="checks">
+    <label><input type="checkbox" id="ver-corr" checked> Correctivas</label>
+    <label><input type="checkbox" id="ver-prev" checked> Preventivas</label>
+    <label title="Muestra la descripción completa en lugar del resumen"><input type="checkbox" id="desc-completa"> Descripción completa</label>
+  </div>
+  <button id="cargar">Cargar</button>
+  <button id="contraer" class="gris">Contraer todo</button>
+</div>
+
+<div class="resumen" id="resumen"></div>
+
+<div class="marco">
+  <table id="tabla">
+    <thead id="cabecera"></thead>
+    <tbody id="cuerpo">
+      <tr><td class="estado-carga">Cargando…</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="leyenda">
+  <span><i class="muestra e-P"></i> P · Pendiente</span>
+  <span><i class="muestra e-R"></i> R · Realizada</span>
+  <span><i class="muestra e-D"></i> D · Deshabilitada</span>
+  <span><i class="muestra e-otro"></i> otro estado</span>
+  <span><i class="muestra reprog" style="background:#fff"></i> reprogramada</span>
+  <span><span class="tag-c">[C]</span> correctiva: barra continua del inicio al término</span>
+  <span>preventiva: una marca por ocurrencia</span>
+</div>
+
+<script>
+const DIAS = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
+const colapsados = new Set();
+let datos = null;   // { dias, grupos }
+
+const $ = (id) => document.getElementById(id);
+
+// --- Fechas sin pasar por UTC (new Date('2026-11-16') daría el día anterior en husos negativos) ---
+const aFecha = (texto) => { const [a, m, d] = texto.split('-').map(Number); return new Date(a, m - 1, d); };
+const aTexto = (f) => `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, '0')}-${String(f.getDate()).padStart(2, '0')}`;
+const rango = (desde, hasta) => {
+  const dias = [];
+  for (let f = aFecha(desde); aTexto(f) <= hasta; f.setDate(f.getDate() + 1)) dias.push(aTexto(f));
+  return dias;
+};
+
+// --- Resumen de una descripción larga -------------------------------------------------------
+// Las descripciones son muy desparejas: 60 de las 159 tareas de esta semana tienen menos de 30
+// caracteres ("Llenar data OCL") y las correctivas llegan a 473, escritas por cláusulas
+// ("Automatización, control y comunicaciones, modificación del PLC de equipos auxiliares...").
+//
+// El resumen corta en el ÚLTIMO separador fuerte (. ; : ,) que entre en el límite, que es donde
+// termina una idea. Si el primer separador deja un trozo demasiado corto para entenderse se
+// ignora: sin esto, "Sección N° 05: Cambio de dos válvulas..." se resumiría como "Sección N° 05".
+// Si no hay separador, se corta en el último espacio para no partir una palabra.
+const LIMITE = 100;
+const MIN_UTIL = 30;
+
+function resumir(texto, limite = LIMITE) {
+  const t = String(texto || '').replace(/\s+/g, ' ').trim();
+  if (t.length <= limite) return { texto: t, recortado: false, largo: t.length };
+
+  const zona = t.slice(0, limite + 1);
+  let corte = -1;
+  for (const m of zona.matchAll(/[.;:,](\s|$)/g)) {
+    if (m.index >= MIN_UTIL) corte = m.index;   // queda el último que sirva
+  }
+  if (corte === -1) {
+    const espacio = zona.lastIndexOf(' ');
+    corte = espacio > MIN_UTIL ? espacio : limite;
+  }
+  return { texto: t.slice(0, corte).trim() + '…', recortado: true, largo: t.length };
+}
+
+const escapar = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+const traer = async (ruta) => {
+  const r = await fetch(ruta);
+  if (!r.ok) throw new Error(`${ruta} devolvió ${r.status}`);
+  const d = await r.json();
+  return d.results !== undefined ? d.results : d;
+};
+
+// --- Carga y armado de las filas -------------------------------------------------------------
+async function cargar() {
+  // Todo adentro del try: si algo falla, el error se ve en pantalla. Antes solo estaba protegida la
+  // consulta a la API, así que un error al armar las filas dejaba la página en "Cargando…" para
+  // siempre, sin decir nada (pasó: un campo renombrado y mal actualizado en el ordenamiento).
+  try {
+    await cargarInterno();
+  } catch (e) {
+    console.error(e);
+    $('cuerpo').innerHTML = `<tr><td class="estado-carga">Falló al armar el gráfico: ${e.message}<br><small>El detalle completo está en la consola del navegador (F12).</small></td></tr>`;
+  }
+}
+
+async function cargarInterno() {
+  const desde = $('desde').value, hasta = $('hasta').value;
+  if (!desde || !hasta || hasta < desde) { alert('Revise el rango de fechas.'); return; }
+  $('cuerpo').innerHTML = '<tr><td class="estado-carga">Cargando…</td></tr>';
+
+  let instancias, equipos, areas, plantas, sistemas;
+  try {
+    [instancias, equipos, areas, plantas, sistemas] = await Promise.all([
+      traer(`/api/taskp/?date__gte=${desde}&date__lte=${hasta}&page_size=2000&ordering=date`),
+      traer('/api/equipments/?page_size=10000'),
+      traer('/api/areas/?page_size=10000'),
+      traer('/api/plants/?page_size=10000'),
+      traer('/api/systems/?page_size=10000'),
+    ]);
+  } catch (e) {
+    $('cuerpo').innerHTML = `<tr><td class="estado-carga">No se pudo leer la API: ${e.message}</td></tr>`;
+    return;
+  }
+
+  const porId = (lista) => Object.fromEntries(lista.map((x) => [x.id, x]));
+  const mapaEq = porId(equipos), mapaArea = porId(areas), mapaPlanta = porId(plantas), mapaSis = porId(sistemas);
+
+  // Jerarquía de una preventiva: su plantilla solo trae el id del equipo.
+  const jerarquiaDe = (equipoId) => {
+    const eq = mapaEq[equipoId] || {};
+    const area = mapaArea[eq.area] || {};
+    return {
+      planta: (mapaPlanta[area.plant] || {}).name || '(sin planta)',
+      area: area.name || '(sin área)',
+      sistema: (mapaSis[eq.system] || {}).name || '(sin sistema)',
+      equipo: [eq.name, eq.description].filter(Boolean).join(' '),
+    };
+  };
+
+  // Una fila por tarea padre.
+  const filas = new Map();
+  for (const inst of instancias) {
+    const c = inst.corrective_task, t = inst.task;
+    if (!c && !t) continue;                       // huérfana: la API ya las excluye, por si acaso
+    const clave = c ? `C${c.id}` : `P${t.id}`;
+    if (!filas.has(clave)) {
+      const j = c
+        ? { planta: c.planta || '(sin planta)', area: c.area || '(sin área)',
+            sistema: c.sistema || '(sin sistema)',
+            equipo: [c.equipo, c.equipo_desc].filter(Boolean).join(' ') }
+        : jerarquiaDe(t.equipment);
+      filas.set(clave, {
+        tipo: c ? 'C' : 'P',
+        // Nombre corto del catálogo ("Actualización 107"): pasa a ser el dato secundario.
+        nombreCorto: c ? (c.task_catalog_name || c.name || `Correctiva #${c.id}`)
+                       : (t.name || t.task_catalog_description || `Tarea #${t.id}`),
+        // La descripción es ahora la etiqueta de la fila.
+        descripcion: (c ? c.description : t.description) || '',
+        turno: c ? (c.turno || '') : (t.turn || ''),
+        rango: c && c.creation_date ? `${c.creation_date} → ${c.completion_date || 'abierta'}` : '',
+        ...j,
+        porDia: {},
+      });
+    }
+    filas.get(clave).porDia[inst.date] = {
+      id: inst.id,
+      estado: (inst.estado && inst.estado.estado_nombre) || '?',
+      reprogramada: Boolean(inst.rescheduled || inst.reschedule_date),
+      reprogramadaA: inst.reschedule_date,
+      termino: inst.completion_date,
+    };
+  }
+
+  // Agrupadas por planta · área · sistema.
+  const grupos = new Map();
+  for (const fila of filas.values()) {
+    const clave = `${fila.planta} · ${fila.area} · ${fila.sistema}`;
+    if (!grupos.has(clave)) grupos.set(clave, []);
+    grupos.get(clave).push(fila);
+  }
+  // Correctivas primero (son el evento) y después las preventivas, cada grupo por su etiqueta.
+  const etiquetaDe = (f) => f.descripcion || f.nombreCorto || '';
+  for (const lista of grupos.values()) {
+    lista.sort((a, b) => (a.tipo === b.tipo
+      ? etiquetaDe(a).localeCompare(etiquetaDe(b))
+      : (a.tipo === 'C' ? -1 : 1)));
+  }
+
+  datos = { dias: rango(desde, hasta), grupos: new Map([...grupos.entries()].sort()) };
+  dibujar();
+}
+
+// --- Dibujo -----------------------------------------------------------------------------------
+function visibles() {
+  const texto = $('buscar').value.trim().toLowerCase();
+  const verC = $('ver-corr').checked, verP = $('ver-prev').checked;
+  const salida = new Map();
+  for (const [grupo, lista] of datos.grupos) {
+    const filtradas = lista.filter((f) =>
+      (f.tipo === 'C' ? verC : verP) &&
+      (texto === '' || `${f.nombreCorto} ${f.descripcion} ${f.equipo}`.toLowerCase().includes(texto)));
+    if (filtradas.length) salida.set(grupo, filtradas);
+  }
+  return salida;
+}
+
+function dibujar() {
+  if (!datos) return;
+  const { dias } = datos;
+  const grupos = visibles();
+
+  // Cabecera: nombre y número de día, y debajo el total de actividades de ese día.
+  const totalPorDia = {};
+  let filasTotal = 0, instTotal = 0, corrTotal = 0;
+  const cuentaEstado = { P: 0, R: 0, D: 0, otro: 0 };
+  for (const lista of grupos.values()) {
+    for (const f of lista) {
+      filasTotal++;
+      if (f.tipo === 'C') corrTotal++;
+      for (const dia of dias) {
+        const celda = f.porDia[dia];
+        if (!celda) continue;
+        instTotal++;
+        totalPorDia[dia] = (totalPorDia[dia] || 0) + 1;
+        cuentaEstado[['P', 'R', 'D'].includes(celda.estado) ? celda.estado : 'otro']++;
+      }
+    }
+  }
+
+  $('cabecera').innerHTML = `
+    <tr>
+      <th class="etq">Tarea · ${filasTotal} filas</th>
+      ${dias.map((d) => {
+        const f = aFecha(d);
+        return `<th class="dia">${DIAS[(f.getDay() + 6) % 7]}<small>${f.getDate()}</small></th>`;
+      }).join('')}
+    </tr>
+    <tr class="totales">
+      <th class="etq">Actividades por día</th>
+      ${dias.map((d) => `<th class="dia">${totalPorDia[d] || '·'}</th>`).join('')}
+    </tr>`;
+
+  $('resumen').innerHTML = [
+    `<span class="chip">${filasTotal} tareas</span>`,
+    `<span class="chip">${instTotal} actividades</span>`,
+    `<span class="chip c">[C] ${corrTotal} correctivas</span>`,
+    `<span class="chip">${filasTotal - corrTotal} preventivas</span>`,
+    `<span class="chip p">P ${cuentaEstado.P}</span>`,
+    `<span class="chip r">R ${cuentaEstado.R}</span>`,
+    `<span class="chip d">D ${cuentaEstado.D}</span>`,
+    cuentaEstado.otro ? `<span class="chip">otros ${cuentaEstado.otro}</span>` : '',
+  ].join('');
+
+  const esFinde = (d) => { const n = (aFecha(d).getDay() + 6) % 7; return n >= 5; };
+  const filas = [];
+
+  for (const [grupo, lista] of grupos) {
+    const cerrado = colapsados.has(grupo);
+    filas.push(`<tr class="grupo" data-grupo="${encodeURIComponent(grupo)}">
+      <td colspan="${dias.length + 1}">
+        <span class="flecha">${cerrado ? '▸' : '▾'}</span>${grupo}
+        <span class="cuenta">${lista.length} tarea(s)</span>
+      </td></tr>`);
+    if (cerrado) continue;
+
+    for (const f of lista) {
+      const celdas = dias.map((dia, i) => {
+        const c = f.porDia[dia];
+        const clase = `celda${esFinde(dia) ? ' finde' : ''}`;
+        if (!c) return `<td class="${clase}"></td>`;
+
+        const est = ['P', 'R', 'D'].includes(c.estado) ? c.estado : 'otro';
+        // El tooltip lleva SIEMPRE la descripción completa, sin resumir.
+        const ayuda = escapar([
+          f.descripcion || f.nombreCorto,
+          `Catálogo: ${f.nombreCorto}`,
+          `Orden de trabajo #${c.id}`,
+          `Día: ${dia}`,
+          `Estado: ${c.estado}`,
+          f.turno ? `Turno: ${f.turno}` : '',
+          f.rango ? `Correctiva: ${f.rango}` : '',
+          c.reprogramadaA ? `Reprogramada al ${c.reprogramadaA}` : '',
+          c.termino ? `Cerrada el ${String(c.termino).slice(0, 10)}` : '',
+        ].filter(Boolean).join('\n'));
+
+        if (f.tipo === 'P') {
+          return `<td class="${clase}"><div class="marca e-${est}${c.reprogramada ? ' reprog' : ''}" title="${ayuda}"></div></td>`;
+        }
+        // Correctiva: se unen los días consecutivos.
+        const ini = i === 0 || !f.porDia[dias[i - 1]] ? ' ini' : '';
+        const fin = i === dias.length - 1 || !f.porDia[dias[i + 1]] ? ' fin' : '';
+        return `<td class="${clase}"><div class="seg e-${est}${ini}${fin}${c.reprogramada ? ' reprog' : ''}" title="${ayuda}"></div></td>`;
+      }).join('');
+
+      // Etiqueta = descripción (resumida si es larga). El nombre corto del catálogo baja al
+      // subtítulo, junto con el equipo, el turno y el rango de la correctiva.
+      const completa = $('desc-completa').checked;
+      const resumen = resumir(f.descripcion || f.nombreCorto, completa ? 10000 : LIMITE);
+      const etiqueta = escapar(completa ? (f.descripcion || f.nombreCorto) : resumen.texto);
+      const sub = [f.nombreCorto, f.equipo || '(sin equipo)',
+                   f.turno ? 'turno ' + f.turno : '', f.rango].filter(Boolean).join(' · ');
+
+      filas.push(`<tr class="${f.tipo === 'C' ? 'corr' : ''}">
+        <td class="etq" title="${escapar(f.descripcion)}">
+          <span class="titulo">${f.tipo === 'C' ? '<span class="tag-c">[C]</span>' : ''}${etiqueta}</span>
+          <span class="sub">${escapar(sub)}${resumen.recortado && !completa ? ` <span class="corte">· ${resumen.largo} caracteres</span>` : ''}</span>
+        </td>${celdas}</tr>`);
+    }
+  }
+
+  $('cuerpo').innerHTML = filas.length
+    ? filas.join('')
+    : `<tr><td class="estado-carga" colspan="${dias.length + 1}">No hay actividades en el rango con esos filtros.</td></tr>`;
+
+  $('cuerpo').querySelectorAll('tr.grupo').forEach((tr) => {
+    tr.addEventListener('click', () => {
+      const g = decodeURIComponent(tr.dataset.grupo);
+      colapsados.has(g) ? colapsados.delete(g) : colapsados.add(g);
+      dibujar();
+    });
+  });
+}
+
+$('cargar').addEventListener('click', cargar);
+$('buscar').addEventListener('input', dibujar);
+$('ver-corr').addEventListener('change', dibujar);
+$('ver-prev').addEventListener('change', dibujar);
+$('desc-completa').addEventListener('change', () => {
+  document.body.classList.toggle('completa', $('desc-completa').checked);
+  dibujar();
+});
+$('contraer').addEventListener('click', () => {
+  if (!datos) return;
+  const todos = [...datos.grupos.keys()];
+  const hayAbiertos = todos.some((g) => !colapsados.has(g));
+  colapsados.clear();
+  if (hayAbiertos) todos.forEach((g) => colapsados.add(g));
+  dibujar();
+});
+
+cargar();
+</script>
+</body>
+</html>

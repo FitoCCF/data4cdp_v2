@@ -12,6 +12,18 @@ def estado_es_realizado(nombre) -> bool:
     return texto == 'R' or texto.startswith('REALIZ')
 
 
+def estado_es_pendiente(nombre) -> bool:
+    """True si el nombre de estado corresponde a 'pendiente' (P, id 2 hoy)."""
+    texto = (nombre or '').strip().upper()
+    return texto == 'P' or texto.startswith('PEND')
+
+
+def estado_es_deshabilitado(nombre) -> bool:
+    """True si el nombre de estado corresponde a 'deshabilitado' (D, id 3 hoy)."""
+    texto = (nombre or '').strip().upper()
+    return texto == 'D' or texto.startswith('DESHAB')
+
+
 def q_estado_realizado(prefijo: str = 'estado') -> Q:
     """Versión SQL de estado_es_realizado(), para filtrar TaskP sin traer las filas a Python.
 
@@ -238,7 +250,13 @@ class CorrectiveTask(models.Model):
     task_catalog = models.ForeignKey(TaskCatalog, on_delete=models.SET_NULL, null=True, blank=True) # Clasificación del catálogo si aplica
     equipment = models.ForeignKey(Equipment, on_delete=models.CASCADE) # Equipo que se rompió/falló
     description = models.TextField() # Descripción del incidente
-    creation_date = models.DateField() # Fecha de reporte
+    creation_date = models.DateField() # Fecha de reporte = fecha de INICIO de la correctiva
+    # Fecha de término real del trabajo. Nullable porque una correctiva abierta todavía no la tiene,
+    # y porque las 84 que ya existían se cargaron sin ella. No la llena nadie automáticamente: el
+    # cierre se reporta a mano desde el modal de Tareas Correctivas.
+    # Es distinta de TaskP.completion_date, que es el cierre de UNA de las ocurrencias programadas:
+    # una correctiva agendada varios días tiene una por día, y esta es la del trabajo completo.
+    completion_date = models.DateField(null=True, blank=True)
     priority = models.IntegerField() # Nivel de criticidad
     created_by_user = models.ForeignKey(User, on_delete=models.CASCADE) # Quien lo reportó
     root_cause = models.TextField(null=True, blank=True) # Causa raíz diagnosticada

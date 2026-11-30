@@ -34,7 +34,7 @@
     <div class="grid-wrapper">
       <ExcelGrid
         v-if="!loading"
-        title="Cronograma y Ejecución de Tareas Programadas Preventivas (Haz clic para seleccionar o doble clic para gestionar Cierre / Reprogramación)"
+        title="Cronograma y Ejecución de Tareas Programadas, preventivas y correctivas (Haz clic para seleccionar o doble clic para gestionar Cierre / Reprogramación)"
         :headers="gridHeaders"
         :data="gridData"
         :columnsConfig="gridConfig"
@@ -58,134 +58,17 @@
     </div>
 
     <!-- MODAL ESPECIALIZADO PARA CIERRES Y REPROGRAMACIONES DE TASKP -->
-    <div v-if="isModalOpen" class="modal-backdrop" @click.self="closeModal">
-      <div class="modal-dialog">
-        <!-- Cabecera del modal -->
-        <div class="modal-header">
-          <h3>📋 Gestión de Orden de Trabajo #{{ modalForm.id || 'N/A' }}</h3>
-          <button class="btn-close" @click="closeModal">✕</button>
-        </div>
-
-        <!-- Selector de pestañas dentro del modal -->
-        <div class="modal-tabs">
-          <button
-            type="button"
-            class="tab-btn"
-            :class="{ active: activeTab === 'close' }"
-            @click="activeTab = 'close'"
-          >
-            ✅ Cierre / Finalización
-          </button>
-          <button
-            type="button"
-            class="tab-btn"
-            :class="{ active: activeTab === 'reschedule' }"
-            @click="activeTab = 'reschedule'"
-          >
-            🗓️ Reprogramación / Excepción
-          </button>
-        </div>
-
-        <!-- Cuerpo del formulario modal -->
-        <div class="modal-body">
-          <form @submit.prevent="saveTaskPFromModal">
-            <!-- INFORMACIÓN RESUMIDA DE LA TAREA PROGRAMADA -->
-            <div class="task-info-card">
-              <div><strong>Descripción / Catálogo:</strong> {{ selectedTaskCatalogDesc }}</div>
-              <div><strong>Ubicación:</strong> {{ selectedTaskLocation }}</div>
-              <div><strong>Fecha Planificada:</strong> {{ modalForm.date || 'Sin fecha' }} (Semana {{ modalForm.week || '-' }})</div>
-            </div>
-
-            <!-- PESTAÑA 1: CIERRE Y FINALIZACIÓN DE ORDEN DE TRABAJO -->
-            <div v-if="activeTab === 'close'" class="tab-content">
-              <fieldset class="form-section">
-                <legend>✅ Registro de Ejecución Real y Cierre</legend>
-
-                <div class="form-row">
-                  <!-- Estado de Ejecución -->
-                  <div class="form-group required">
-                    <label for="modal-estado">Estado de Ejecución (*):</label>
-                    <select id="modal-estado" v-model="modalForm.estado_id" class="form-control" required>
-                      <option v-for="e in estadosList" :key="e.id" :value="e.id">
-                        {{ e.estado_nombre || e.name }}
-                      </option>
-                    </select>
-                  </div>
-
-                  <!-- Fecha Real de Término / Completado -->
-                  <div class="form-group">
-                    <label for="modal-completion-date">Fecha de Término Real:</label>
-                    <input id="modal-completion-date" type="date" v-model="modalForm.completion_date" class="form-control" />
-                  </div>
-                </div>
-
-                <!-- Comentarios u observaciones finales del operador -->
-                <div class="form-group">
-                  <label for="modal-comments">Comentarios / Notas de Cierre:</label>
-                  <textarea id="modal-comments" v-model="modalForm.comments" class="form-control" rows="4" placeholder="Ingrese hallazgos, repuestos utilizados u observaciones de cierre..."></textarea>
-                </div>
-              </fieldset>
-            </div>
-
-            <!-- PESTAÑA 2: REPROGRAMACIÓN Y MANEJO DE EXCEPCIONES -->
-            <div v-if="activeTab === 'reschedule'" class="tab-content">
-              <fieldset class="form-section">
-                <legend>🗓️ Control de Reprogramación</legend>
-
-                <div class="form-row">
-                  <!-- Marca de Reprogramado (Booleano) -->
-                  <div class="form-group checkbox-group">
-                    <label class="checkbox-label">
-                      <input type="checkbox" v-model="modalForm.rescheduled" />
-                      <strong>Marcar como Tarea Reprogramada / Atrasada</strong>
-                    </label>
-                  </div>
-
-                  <!-- Marca de Reprogramación Permanente -->
-                  <div class="form-group checkbox-group">
-                    <label class="checkbox-label">
-                      <input type="checkbox" v-model="modalForm.is_permanent_reschedule" />
-                      <strong>Aplicar Reprogramación Permanente a Rutinas Futuras</strong>
-                    </label>
-                  </div>
-                </div>
-
-                <div class="form-row">
-                  <!-- Nueva Fecha Reprogramada -->
-                  <div class="form-group" :class="{ required: modalForm.rescheduled }">
-                    <label for="modal-rescheduled-date">Nueva Fecha Reprogramada:</label>
-                    <input id="modal-rescheduled-date" type="date" v-model="modalForm.reschedule_date" class="form-control" :required="modalForm.rescheduled" />
-                  </div>
-
-                  <!-- Grupo / Operador Asignado -->
-                  <div class="form-group">
-                    <label for="modal-group">Grupo / Cuadrilla Asignada:</label>
-                    <select id="modal-group" v-model="modalForm.group_id" class="form-control">
-                      <option :value="null">-- Sin Grupo Asignado --</option>
-                      <option v-for="u in usersPList" :key="u.id" :value="u.id">{{ u.name }}</option>
-                    </select>
-                  </div>
-                </div>
-
-                <!-- Razón o Justificación de la Reprogramación -->
-                <div class="form-group" :class="{ required: modalForm.rescheduled }">
-                  <label for="modal-reschedule-reason">Razón / Justificación Técnica de la Reprogramación:</label>
-                  <textarea id="modal-reschedule-reason" v-model="modalForm.reschedule_reason" class="form-control" rows="3" placeholder="Ej. Retraso en llegada de repuestos, falta de disponibilidad de equipo..." :required="modalForm.rescheduled"></textarea>
-                </div>
-              </fieldset>
-            </div>
-
-            <!-- Botones de Acción del Modal -->
-            <div class="modal-footer">
-              <button type="button" class="btn btn-secondary" @click="closeModal">Cancelar</button>
-              <button type="submit" class="btn btn-success" :disabled="modalSaving">
-                {{ modalSaving ? 'Guardando...' : 'Guardar Cambios de la Orden' }}
-              </button>
-            </div>
-          </form>
-        </div>
-      </div>
-    </div>
+    <!-- El marcado y el estilo viven ahora en components/TaskPModal.vue, para que el calendario
+         mensual abra el mismo modal con doble clic en la columna Tarea. -->
+    <TaskPModal
+      :item="ordenAbierta"
+      :estados="estadosList"
+      :grupos="usersPList"
+      :descripcion="selectedTaskCatalogDesc"
+      :ubicacion="selectedTaskLocation"
+      @close="closeModal"
+      @saved="ordenGuardada"
+    />
   </div>
 </template>
 
@@ -198,6 +81,8 @@ import { api } from '../../api';
 import { buildGridParams, createGridValuesLoader } from '../../utils/gridQuery';
 // Importamos el componente reutilizable de grilla editable interactiva
 import ExcelGrid from '../../components/ExcelGrid.vue';
+// Modal de cierre / reprogramación de la orden de trabajo, compartido con el calendario mensual
+import TaskPModal from '../../components/TaskPModal.vue';
 // Importamos el composable para la resolución de la jerarquía de equipos (Planta -> Área -> Sistema -> Equipo)
 import { useEquipmentHierarchies } from '../../composables/useEquipmentHierarchies';
 
@@ -233,31 +118,10 @@ const estadosList = ref([]);
 // Obtenemos funciones para resolver los nombres de la jerarquía de cada equipo
 const { equipmentsList, loadDependencies, getEquipmentHierarchyRow } = useEquipmentHierarchies();
 
-// --- ESTADOS REACTIVOS PARA MODAL ESPECIALIZADO ---
-// Controla la visibilidad del modal de gestión
-const isModalOpen = ref(false);
-// Controla la pestaña activa del modal ('close' para finalización o 'reschedule' para reprogramación)
-const activeTab = ref('close');
-// Estado de guardado dentro del modal
-const modalSaving = ref(false);
-
-// Objeto de formulario reactivo para el modal de TaskP
-const modalForm = ref({
-  id: null,
-  task_id: null,
-  date: '',
-  year: null,
-  week: null,
-  estado_id: null,
-  completion_date: '',
-  comments: '',
-  rescheduled: false,
-  reschedule_date: '',
-  reschedule_reason: '',
-  is_permanent_reschedule: false,
-  group_id: null,
-  priority: 2
-});
+// --- MODAL ESPECIALIZADO (components/TaskPModal.vue) ---
+// La orden de trabajo que el modal está mostrando; null = cerrado. El formulario, las pestañas y el
+// guardado viven dentro del componente, que también los comparte con el calendario mensual.
+const ordenAbierta = ref(null);
 
 // Textos descriptivos para el encabezado informativo del modal
 const selectedTaskCatalogDesc = ref('');
@@ -281,9 +145,13 @@ const gridHeaders = [
   'Fecha Completado', 
   'Comentarios / Notas', 
   'Reprogramado', 
-  'Razón Reprogramación', 
-  'Nueva Fecha Reprog.', 
-  'Reprog. Permanente'
+  'Razón Reprogramación',
+  'Nueva Fecha Reprog.',
+  'Reprog. Permanente',
+  // Dos columnas calculadas, al final para no mover los índices de gridConfig. No son campos de
+  // TaskP: se arman en gridData y handleSave las ignora.
+  'Tipo',
+  'Tarea Correctiva'
 ];
 
 // Mapeo exacto de las claves del modelo TaskP y relaciones de jerarquía
@@ -305,8 +173,12 @@ const colKeys = [
   'comments', 
   'rescheduled', 
   'reschedule_reason', 
-  'reschedule_date', 
-  'is_permanent_reschedule'
+  'reschedule_date',
+  'is_permanent_reschedule',
+  // Calculadas (no existen en el modelo). Si algún día esta grilla pasa a filterScope='all', estas
+  // dos hay que excluirlas del filtrado y del orden del servidor: no son campos consultables.
+  'tipo_tarea',
+  'correctiva_desc'
 ];
 // Campo de la API que corresponde a cada columna de la grilla (por índice).
 const colToField = colKeys.map(key => ({
@@ -364,16 +236,40 @@ const gridConfig = computed(() => {
     11: { type: 'select', options: estadoOptions },
     12: { type: 'select', options: priorityOptions },
     15: { type: 'select', options: boolOptions },
-    18: { type: 'select', options: boolOptions }
+    18: { type: 'select', options: boolOptions },
+    // Calculadas: se muestran pero no se editan ni se guardan.
+    19: { readOnly: true },
+    20: { readOnly: true }
   };
 });
 
 // --- HELPER PARA RESOLVER EL ID DEL EQUIPO DESDE TASKP ---
+// Una instancia de TaskP cuelga de una plantilla preventiva (task) O de una correctiva
+// (corrective_task), y el equipo vive en la que corresponda. Antes solo se miraba `task` y, si no
+// había, se buscaba `item.equipment`: ese campo NO existe en el modelo TaskP (es un resto del script
+// suelto backend/taskp.py), así que toda fila de correctiva quedaba sin equipo y con las cuatro
+// columnas de jerarquía (planta, área, sistema, equipo) vacías.
 const getEquipmentIdFromTaskP = (item) => {
-  if (item.task && typeof item.task === 'object') {
-    return typeof item.task.equipment === 'object' ? item.task.equipment?.id : item.task.equipment;
-  }
-  return item.equipment || null;
+  const equipoDe = (relacion) => {
+    if (!relacion || typeof relacion !== 'object') return null;
+    return typeof relacion.equipment === 'object' ? relacion.equipment?.id : relacion.equipment;
+  };
+  return equipoDe(item.task) ?? equipoDe(item.corrective_task) ?? null;
+};
+
+// --- HELPERS PARA LAS FILAS DE CORRECTIVAS ---
+
+// true si la instancia viene de una tarea correctiva y no de una plantilla preventiva.
+const esCorrectiva = (item) => Boolean(item.corrective_task);
+
+// Descripción de una correctiva. Se prefiere el nombre del catálogo, igual que hace la vista semanal
+// (Coalesce de task__task_catalog__name, corrective_task__task_catalog__name, corrective_task__name).
+const descripcionCorrectiva = (item) => {
+  const correctiva = item.corrective_task;
+  if (!correctiva) return '';
+  const catalogoId = typeof correctiva.task_catalog === 'object' ? correctiva.task_catalog?.id : correctiva.task_catalog;
+  const catalogo = taskCatalogList.value.find(c => c.id === catalogoId) || {};
+  return catalogo.description || catalogo.name || correctiva.name || `Correctiva #${correctiva.id}`;
 };
 
 // --- TRANSFORMACIÓN DE DATOS A MATRIZ 2D PARA EXCELGRID ---
@@ -387,6 +283,17 @@ const gridData = computed(() => {
       if (key === 'equipment__area__name') return areaName;
       if (key === 'equipment__system__name') return systemName;
       if (key === 'equipment__name') return equipmentName;
+
+      // Columnas calculadas: distinguen de un vistazo el origen de la fila y muestran la descripción
+      // de la correctiva, que no cabe en la columna 1 (es un desplegable de plantillas preventivas).
+      if (key === 'tipo_tarea') {
+        if (esCorrectiva(item)) return 'Correctiva';
+        // Sin plantilla y sin correctiva: en la base hay 8 así (semana 3308, junio). Hoy no llegan
+        // acá, porque TaskPViewSet.get_queryset las excluye igual que la vista semanal; es una
+        // red por si alguna vez entran, para que no se hagan pasar por preventivas.
+        return item.task ? 'Preventiva' : 'Sin origen';
+      }
+      if (key === 'correctiva_desc') return descripcionCorrectiva(item);
 
       if (key === 'task_id') {
         const val = item.task;
@@ -503,109 +410,60 @@ const handleRowDblClick = ({ row }) => {
   const taskPId = Number(row[0]);
   if (isNaN(taskPId) || !taskPId) return;
 
-  const item = rawTasksP.value.find(t => t.id === taskPId);
-  if (item) {
-    selectedTaskPItem.value = item;
-    populateModalFormWithTaskP(item);
-    isModalOpen.value = true;
-  }
+  abrirOrden(rawTasksP.value.find(t => t.id === taskPId));
 };
 
 // --- GESTIÓN DEL MODAL DE TASKP ---
-const populateModalFormWithTaskP = (item) => {
+// Arma los dos textos informativos de la cabecera del modal (el resto lo resuelve el componente).
+const prepararTextosDelModal = (item) => {
   if (!item) return;
 
   const taskId = typeof item.task === 'object' ? item.task?.id : item.task;
-  const groupId = typeof item.group === 'object' ? item.group?.id : item.group;
-  const estadoId = typeof item.estado === 'object' ? item.estado?.id : item.estado;
-
-  // Obtenemos textos informativos para la cabecera del modal
   const taskObj = tasksList.value.find(t => t.id === taskId) || {};
   const catalogId = typeof taskObj.task_catalog === 'object' ? taskObj.task_catalog?.id : taskObj.task_catalog;
   const catObj = taskCatalogList.value.find(c => c.id === catalogId) || {};
-  selectedTaskCatalogDesc.value = catObj.description || taskObj.name || `Tarea #${taskId || '-'}`;
+  // En una fila de correctiva no hay plantilla: sin esto la cabecera del modal decía "Tarea #-".
+  selectedTaskCatalogDesc.value = esCorrectiva(item)
+    ? `Correctiva: ${descripcionCorrectiva(item)}`
+    : (catObj.description || taskObj.name || `Tarea #${taskId || '-'}`);
 
   const eqId = getEquipmentIdFromTaskP(item);
   const { plantName, areaName, systemName, equipmentName } = getEquipmentHierarchyRow(eqId);
   selectedTaskLocation.value = `${plantName} / ${areaName} / ${systemName} / ${equipmentName}`;
+};
 
-  let compDate = item.completion_date || '';
-  if (compDate.includes('T')) compDate = compDate.split('T')[0];
-
-  let resDate = item.reschedule_date || '';
-  if (resDate.includes('T')) resDate = resDate.split('T')[0];
-
-  modalForm.value = {
-    id: item.id,
-    task_id: taskId || null,
-    date: item.date || '',
-    year: item.year || null,
-    week: item.week || null,
-    estado_id: estadoId || (estadosList.value.length > 0 ? estadosList.value[0].id : null),
-    completion_date: compDate,
-    comments: item.comments || '',
-    rescheduled: item.rescheduled || false,
-    reschedule_date: resDate,
-    reschedule_reason: item.reschedule_reason || '',
-    is_permanent_reschedule: item.is_permanent_reschedule || false,
-    group_id: groupId || null,
-    priority: item.priority || 2
-  };
+const abrirOrden = (item) => {
+  if (!item) return;
+  selectedTaskPItem.value = item;
+  prepararTextosDelModal(item);
+  ordenAbierta.value = item;
 };
 
 // Abre el modal especializado jalando la tarea actualmente seleccionada en ExcelGrid
 const openManagementModal = () => {
   if (selectedTaskPItem.value) {
-    populateModalFormWithTaskP(selectedTaskPItem.value);
-    isModalOpen.value = true;
+    abrirOrden(selectedTaskPItem.value);
     return;
   }
 
   // Fallback: Si el usuario aún no ha hecho clic en ninguna fila, se usa el primer registro cargado
   if (rawTasksP.value.length > 0) {
-    selectedTaskPItem.value = rawTasksP.value[0];
-    populateModalFormWithTaskP(rawTasksP.value[0]);
-    isModalOpen.value = true;
+    abrirOrden(rawTasksP.value[0]);
   } else {
     alert('No hay órdenes de trabajo disponibles en la grilla.');
   }
 };
 
 const closeModal = () => {
-  isModalOpen.value = false;
+  ordenAbierta.value = null;
 };
 
-// Guarda los cambios de finalización o reprogramación desde el modal
-const saveTaskPFromModal = async () => {
-  if (!modalForm.value.id) {
-    alert('No hay ninguna orden de trabajo seleccionada.');
-    return;
-  }
-
-  modalSaving.value = true;
-  try {
-    const payload = {
-      task_id: modalForm.value.task_id,
-      estado_id: modalForm.value.estado_id,
-      completion_date: modalForm.value.completion_date || null,
-      comments: modalForm.value.comments ? modalForm.value.comments.trim() : null,
-      rescheduled: Boolean(modalForm.value.rescheduled),
-      reschedule_date: modalForm.value.reschedule_date || null,
-      reschedule_reason: modalForm.value.reschedule_reason ? modalForm.value.reschedule_reason.trim() : null,
-      is_permanent_reschedule: Boolean(modalForm.value.is_permanent_reschedule),
-      group_id: modalForm.value.group_id || null,
-      priority: Number(modalForm.value.priority)
-    };
-
-    await api.put(`taskp/${modalForm.value.id}/`, payload);
-    alert(`Orden de trabajo #${modalForm.value.id} actualizada con éxito.`);
-    closeModal();
-    await loadData(currentPage.value);
-  } catch (e) {
-    alert('Error al guardar los cambios de la orden de trabajo en el servidor.');
-  } finally {
-    modalSaving.value = false;
-  }
+// El componente ya guardó: se cierra y se recarga la página de la grilla.
+const ordenGuardada = async () => {
+  const id = ordenAbierta.value?.id;
+  ordenAbierta.value = null;
+  alert(`Orden de trabajo #${id} actualizada con éxito.`);
+  await loadData(currentPage.value);
 };
 
 const handleSave = async (gridRows) => {
@@ -618,6 +476,8 @@ const handleSave = async (gridRows) => {
 
       colKeys.forEach((key, idx) => {
         if (key.includes('__')) return;
+        // Columnas calculadas: no son campos de TaskP, no se mandan a la API.
+        if (key === 'tipo_tarea' || key === 'correctiva_desc') return;
 
         let val = row[idx];
         if (typeof val === 'string') val = val.trim();
@@ -652,7 +512,7 @@ const handleSave = async (gridRows) => {
     });
 
     await Promise.all(promises);
-    alert('Programación de tareas preventivas actualizada correctamente.');
+    alert('Programación de tareas actualizada correctamente.');
     await loadData(currentPage.value);
   } catch (err) {
     error.value = "Error al guardar cambios. Verifique que las fechas (YYYY-MM-DD) y números sean válidos.";

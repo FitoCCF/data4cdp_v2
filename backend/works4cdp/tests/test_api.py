@@ -7,7 +7,9 @@ from rest_framework.test import APITestCase
 
 from django.db.models import ProtectedError
 
-from works4cdp.models import Area, Assay, AssaysPsi, Equipment, Plant, System, TaskP
+from works4cdp.models import (
+    Area, Assay, AssaysPsi, CorrectiveTask, Equipment, Plant, System, TaskP,
+)
 from works4cdp.tests import factories as f
 
 ROUTER_ENDPOINTS = [
@@ -533,3 +535,430 @@ class BorradoProtegidoTests(APITestCase):
     def test_a_nivel_modelo_levanta_protectederror(self):
         with self.assertRaises(ProtectedError):
             self.h['area'].delete()
+
+
+class ParadaDePlantaApiTests(APITestCase):
+    """La regla de la parada de planta tiene que valer por los dos caminos de la API.
+
+    La vista semanal marca el estado con POST /api/weekly-tasks/; la grilla de Tareas Programadas,
+    con PUT /api/taskp/<id>/. Al pasar una correctiva a R, sus instancias de fecha posterior quedan
+    en D (deshabilitadas) porque esa parada ya se hizo.
+    """
+
+    def setUp(self):
+        h = f.make_hierarchy()
+        self.pendiente = f.make_estado('P')
+        self.realizado = f.make_estado('R')
+        self.deshabilitado = f.make_estado('D')
+        self.correctiva = f.make_corrective(h['equipment'], f.make_user())
+        self.dias = [
+            f.make_taskp(self.pendiente, corrective_task=self.correctiva,
+                         date=datetime.date(2026, 11, 17 + i), week=3329)
+            for i in range(4)
+        ]
+
+    def estados(self):
+        return [TaskP.objects.get(pk=d.pk).estado.estado_nombre for d in self.dias]
+
+    def test_put_de_la_grilla_deshabilita_los_demas_dias(self):
+        respuesta = self.client.put(
+            f'/api/taskp/{self.dias[0].id}/',
+            {'estado_id': self.realizado.id, 'year': 2026, 'week': 3329,
+             'day': 'Martes', 'date': '2026-11-17'},
+            format='json',
+        )
+
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(self.estados(), ['R', 'D', 'D', 'D'])
+
+    def test_post_de_la_vista_semanal_deshabilita_los_demas_dias(self):
+        respuesta = self.client.post(
+            '/api/weekly-tasks/',
+            {'updates': [{'id': self.dias[1].id, 'estado_id': self.realizado.id}]},
+            format='json',
+        )
+
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(self.estados(), ['D', 'R', 'D', 'D'])
+
+    def test_un_put_que_no_cambia_el_estado_no_deshabilita_nada(self):
+        """La grilla guarda todas las filas de la página: un reguardado no debe reaplicar la regla."""
+        self.client.put(
+            f'/api/taskp/{self.dias[0].id}/',
+            {'estado_id': self.pendiente.id, 'year': 2026, 'week': 3329,
+             'day': 'Martes', 'date': '2026-11-17', 'comments': 'sin novedad'},
+            format='json',
+        )
+
+        self.assertEqual(self.estados(), ['P', 'P', 'P', 'P'])
+
+    def test_la_correctiva_sigue_vinculada_despues_del_put(self):
+        """El PUT de la grilla no manda corrective_task_id: el vínculo no se puede perder."""
+        self.client.put(
+            f'/api/taskp/{self.dias[0].id}/',
+            {'estado_id': self.realizado.id, 'year': 2026, 'week': 3329,
+             'day': 'Martes', 'date': '2026-11-17'},
+            format='json',
+        )
+
+        for dia in self.dias:
+            dia.refresh_from_db()
+            self.assertEqual(dia.corrective_task_id, self.correctiva.id)
+
+
+class CorrectiveTaskFechaTerminoTests(APITestCase):
+    """Fecha de término de una correctiva (works4cdp_correctivetask.completion_date).
+
+    `creation_date` es la fecha de reporte, o sea el INICIO, y se dejó como estaba. La de término es
+    nullable: una correctiva abierta no la tiene.
+    """
+
+    def setUp(self):
+        h = f.make_hierarchy()
+        self.equipo = h['equipment']
+        self.usuario = f.make_user()
+        self.correctiva = f.make_corrective(self.equipo, self.usuario,
+                                            creation_date=datetime.date(2026, 11, 17))
+
+    def test_una_correctiva_nueva_nace_sin_fecha_de_termino(self):
+        self.assertIsNone(self.correctiva.completion_date)
+        datos = self.client.get(f'/api/correctivetasks/{self.correctiva.id}/').data
+        self.assertIn('completion_date', datos)
+        self.assertIsNone(datos['completion_date'])
+
+    def test_se_puede_registrar_la_fecha_de_termino_sin_tocar_la_de_reporte(self):
+        respuesta = self.client.patch(
+            f'/api/correctivetasks/{self.correctiva.id}/',
+            {'completion_date': '2026-11-20'}, format='json',
+        )
+
+        self.assertEqual(respuesta.status_code, 200)
+        self.correctiva.refresh_from_db()
+        self.assertEqual(self.correctiva.completion_date, datetime.date(2026, 11, 20))
+        self.assertEqual(self.correctiva.creation_date, datetime.date(2026, 11, 17))
+
+    def test_el_alta_acepta_las_dos_fechas(self):
+        respuesta = self.client.post('/api/correctivetasks/', {
+            'name': 'Cambio de sensor',
+            'equipment': self.equipo.id,
+            'created_by_user': self.usuario.id,
+            'description': 'Sensor fuera de rango',
+            'creation_date': '2026-11-17',
+            'completion_date': '2026-11-19',
+            'priority': 1,
+            'turno': 'DN',
+        }, format='json')
+
+        self.assertEqual(respuesta.status_code, 201, respuesta.data)
+        self.assertEqual(respuesta.data['creation_date'], '2026-11-17')
+        self.assertEqual(respuesta.data['completion_date'], '2026-11-19')
+
+    def test_se_puede_volver_a_dejar_abierta(self):
+        self.correctiva.completion_date = datetime.date(2026, 11, 20)
+        self.correctiva.save(update_fields=['completion_date'])
+
+        self.client.patch(f'/api/correctivetasks/{self.correctiva.id}/',
+                          {'completion_date': None}, format='json')
+
+        self.correctiva.refresh_from_db()
+        self.assertIsNone(self.correctiva.completion_date)
+
+    def test_filtro_para_listar_las_abiertas_y_las_cerradas(self):
+        cerrada = f.make_corrective(self.equipo, self.usuario, name='Ya terminada')
+        cerrada.completion_date = datetime.date(2026, 11, 20)
+        cerrada.save(update_fields=['completion_date'])
+
+        abiertas = self.client.get('/api/correctivetasks/?completion_date__isnull=true').data
+        cerradas = self.client.get('/api/correctivetasks/?completion_date__isnull=false').data
+
+        self.assertEqual([t['id'] for t in abiertas['results']], [self.correctiva.id])
+        self.assertEqual([t['id'] for t in cerradas['results']], [cerrada.id])
+
+    def test_se_puede_ordenar_por_fecha_de_termino(self):
+        respuesta = self.client.get('/api/correctivetasks/?ordering=completion_date')
+        self.assertEqual(respuesta.status_code, 200)
+
+
+class CorrectiveTaskValidacionFechasTests(APITestCase):
+    """La fecha de término no puede ser anterior a la de reporte (CorrectiveTaskSerializer.validate).
+
+    Vale para los dos caminos de la pantalla de Tareas Correctivas (el modal y la grilla) y para
+    cualquier cliente de la API, porque la regla vive en el serializer.
+    """
+
+    def setUp(self):
+        h = f.make_hierarchy()
+        self.equipo = h['equipment']
+        self.usuario = f.make_user()
+        self.correctiva = f.make_corrective(self.equipo, self.usuario,
+                                            creation_date=datetime.date(2026, 11, 17))
+
+    def alta(self, **cambios):
+        datos = {
+            'name': 'Cambio de sensor',
+            'equipment': self.equipo.id,
+            'created_by_user': self.usuario.id,
+            'description': 'Sensor fuera de rango',
+            'creation_date': '2026-11-17',
+            'priority': 1,
+        }
+        datos.update(cambios)
+        return self.client.post('/api/correctivetasks/', datos, format='json')
+
+    def test_alta_con_termino_anterior_al_reporte_se_rechaza(self):
+        respuesta = self.alta(completion_date='2026-11-16')
+
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertIn('completion_date', respuesta.data)
+        self.assertEqual(CorrectiveTask.objects.filter(name='Cambio de sensor').count(), 0)
+
+    def test_alta_el_mismo_dia_se_acepta(self):
+        """Una correctiva puede empezar y terminar en la misma jornada."""
+        self.assertEqual(self.alta(completion_date='2026-11-17').status_code, 201)
+
+    def test_alta_con_termino_posterior_se_acepta(self):
+        self.assertEqual(self.alta(completion_date='2026-11-20').status_code, 201)
+
+    def test_patch_de_solo_la_fecha_de_termino_se_compara_con_la_guardada(self):
+        respuesta = self.client.patch(
+            f'/api/correctivetasks/{self.correctiva.id}/',
+            {'completion_date': '2026-11-10'}, format='json',
+        )
+
+        self.assertEqual(respuesta.status_code, 400)
+        self.correctiva.refresh_from_db()
+        self.assertIsNone(self.correctiva.completion_date)
+
+    def test_no_se_puede_mover_el_reporte_mas_alla_del_termino_ya_registrado(self):
+        self.correctiva.completion_date = datetime.date(2026, 11, 18)
+        self.correctiva.save(update_fields=['completion_date'])
+
+        respuesta = self.client.patch(
+            f'/api/correctivetasks/{self.correctiva.id}/',
+            {'creation_date': '2026-11-25'}, format='json',
+        )
+
+        self.assertEqual(respuesta.status_code, 400)
+        self.correctiva.refresh_from_db()
+        self.assertEqual(self.correctiva.creation_date, datetime.date(2026, 11, 17))
+
+    def test_dejar_la_correctiva_abierta_sigue_permitido(self):
+        self.correctiva.completion_date = datetime.date(2026, 11, 20)
+        self.correctiva.save(update_fields=['completion_date'])
+
+        respuesta = self.client.patch(f'/api/correctivetasks/{self.correctiva.id}/',
+                                      {'completion_date': None}, format='json')
+
+        self.assertEqual(respuesta.status_code, 200)
+        self.correctiva.refresh_from_db()
+        self.assertIsNone(self.correctiva.completion_date)
+
+    def test_el_mensaje_de_error_nombra_las_dos_fechas(self):
+        """El modal muestra el detalle que devuelve la API, así que tiene que ser legible."""
+        respuesta = self.alta(completion_date='2026-11-16')
+
+        mensaje = str(respuesta.data['completion_date'][0])
+        self.assertIn('2026-11-16', mensaje)
+        self.assertIn('2026-11-17', mensaje)
+        self.assertIn('anterior', mensaje)
+
+    def test_un_put_completo_tambien_valida(self):
+        respuesta = self.client.put(
+            f'/api/correctivetasks/{self.correctiva.id}/',
+            {
+                'name': 'Editada',
+                'equipment': self.equipo.id,
+                'created_by_user': self.usuario.id,
+                'description': 'Sigue fallando',
+                'creation_date': '2026-11-17',
+                'completion_date': '2026-11-01',
+                'priority': 2,
+            },
+            format='json',
+        )
+
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertIn('completion_date', respuesta.data)
+
+
+class CorrectivaSeProgramaSolaTests(APITestCase):
+    """Al crear o editar una correctiva por la API, sus días quedan en el calendario.
+
+    Antes había que cargarlos a mano por SQL: la correctiva se guardaba pero no aparecía ni en el
+    calendario semanal ni en el mensual, porque los dos leen works4cdp_taskp.
+    """
+
+    def setUp(self):
+        h = f.make_hierarchy()
+        self.equipo = h['equipment']
+        self.usuario = f.make_user()
+        self.pendiente = f.make_estado('P')
+        self.realizado = f.make_estado('R')
+
+    def alta(self, **cambios):
+        datos = {
+            'name': 'Actualización Controlador',
+            'equipment': self.equipo.id,
+            'created_by_user': self.usuario.id,
+            'description': 'Actualizar firmware',
+            'creation_date': '2026-11-16',
+            'priority': 1,
+            'turno': 'DN',
+        }
+        datos.update(cambios)
+        return self.client.post('/api/correctivetasks/', datos, format='json')
+
+    def fechas_de(self, correctiva_id):
+        return sorted(str(t.date) for t in TaskP.objects.filter(corrective_task_id=correctiva_id))
+
+    def test_el_alta_con_las_dos_fechas_programa_todos_los_dias(self):
+        respuesta = self.alta(completion_date='2026-11-21')
+
+        self.assertEqual(respuesta.status_code, 201)
+        self.assertEqual(self.fechas_de(respuesta.data['id']),
+                         ['2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-21'])
+
+    def test_el_alta_sin_fecha_de_termino_programa_el_dia_del_reporte(self):
+        respuesta = self.alta()
+
+        self.assertEqual(self.fechas_de(respuesta.data['id']), ['2026-11-16'])
+
+    def test_las_instancias_quedan_visibles_en_la_vista_semanal(self):
+        """Es la prueba de lo que el usuario reportó: cargar la correctiva y no verla."""
+        correctiva = self.alta(creation_date='2026-11-17', completion_date='2026-11-18').data
+
+        datos = self.client.get('/api/weekly-tasks/?week=3329&year=2026').data
+        delas = [t for t in datos['tasks'] if t['is_corrective']]
+
+        self.assertEqual(len(delas), 2)
+        self.assertEqual(sorted(str(t['fecha']) for t in delas), ['2026-11-17', '2026-11-18'])
+        self.assertEqual(delas[0]['turno'], 'DN')
+        self.assertTrue(all(t['tarea_descripcion'] for t in delas))
+        self.assertEqual(TaskP.objects.filter(corrective_task_id=correctiva['id']).count(), 2)
+
+    def test_editar_el_termino_desde_el_modal_agrega_los_dias(self):
+        correctiva = self.alta(completion_date='2026-11-17').data
+        self.assertEqual(len(self.fechas_de(correctiva['id'])), 2)
+
+        self.client.patch(f"/api/correctivetasks/{correctiva['id']}/",
+                          {'completion_date': '2026-11-19'}, format='json')
+
+        self.assertEqual(self.fechas_de(correctiva['id']),
+                         ['2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19'])
+
+    def test_acortar_el_rango_quita_los_dias_pendientes(self):
+        correctiva = self.alta(completion_date='2026-11-19').data
+
+        self.client.patch(f"/api/correctivetasks/{correctiva['id']}/",
+                          {'completion_date': '2026-11-17'}, format='json')
+
+        self.assertEqual(self.fechas_de(correctiva['id']), ['2026-11-16', '2026-11-17'])
+
+    def test_un_dia_ya_realizado_sobrevive_al_acortar_el_rango(self):
+        correctiva = self.alta(completion_date='2026-11-19').data
+        hecho = TaskP.objects.get(corrective_task_id=correctiva['id'], date=datetime.date(2026, 11, 19))
+        hecho.estado = self.realizado
+        hecho.save(update_fields=['estado'])
+
+        self.client.patch(f"/api/correctivetasks/{correctiva['id']}/",
+                          {'completion_date': '2026-11-16'}, format='json')
+
+        self.assertIn('2026-11-19', self.fechas_de(correctiva['id']))
+
+    def test_un_rango_absurdo_se_rechaza_con_400(self):
+        respuesta = self.alta(completion_date='2099-11-16')
+
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertIn('completion_date', respuesta.data)
+
+    def test_guardar_sin_cambiar_las_fechas_no_duplica_instancias(self):
+        correctiva = self.alta(completion_date='2026-11-18').data
+
+        self.client.patch(f"/api/correctivetasks/{correctiva['id']}/",
+                          {'root_cause': 'Firmware desactualizado'}, format='json')
+
+        self.assertEqual(len(self.fechas_de(correctiva['id'])), 3)
+
+
+class SincronizarPsiEndpointTests(APITestCase):
+    """POST /api/assayspsi/sync-equipment/ — el botón 'Sincronizar API PSI' de la vista.
+
+    Es el equivalente del de los Courier. La red se simula siempre: ninguna prueba toca el
+    analizador real.
+    """
+
+    RESPUESTA = {'data': [
+        {'fecha': '2026.11.10', 'hora': '10:33:10', 'id': 1678, 'linea': 1, 'promedio': '303.30',
+         'desviacion': '128.58', 'densidad': 1.739, 'solidos_pct': 37.43,
+         'm48': 3.73, 'm65': 10.86, 'm100': 23.49, 'm150': 31.81, 'm200': 39.67, 'p80': 147.33},
+    ]}
+
+    def setUp(self):
+        h = f.make_hierarchy()
+        self.equipo = h['equipment']
+        self.muestra = f.make_sample(self.equipo, tag='L1', name='Alimentación Rougher 5')
+
+    def sincronizar(self, datos=None, payload=None):
+        respuesta_http = mock.MagicMock()
+        respuesta_http.json.return_value = payload or self.RESPUESTA
+        respuesta_http.raise_for_status.return_value = None
+        with mock.patch('works4cdp.services.psi_syncer.PSI_EQUIPMENT_IP_MAP',
+                        {self.equipo.id: '192.168.59.101'}), \
+             mock.patch('requests.Session.get', return_value=respuesta_http):
+            return self.client.post('/api/assayspsi/sync-equipment/',
+                                    datos if datos is not None else {'equipment_id': self.equipo.id},
+                                    format='json')
+
+    def test_sincroniza_y_devuelve_el_resumen(self):
+        r = self.sincronizar()
+
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.data['ok'])
+        self.assertEqual(r.data['insertados'], 1)
+        self.assertEqual(r.data['ip'], '192.168.59.101')
+        self.assertEqual(AssaysPsi.objects.count(), 1)
+
+    def test_los_datos_quedan_visibles_en_la_vista_de_muestreo(self):
+        """La vista pide assayspsi filtrando por el equipo de la muestra."""
+        self.sincronizar()
+
+        datos = self.client.get(f'/api/assayspsi/?sample__equipment={self.equipo.id}').data
+
+        self.assertEqual(datos['count'], 1)
+        fila = datos['results'][0]
+        self.assertEqual(fila['instance'], 1678)
+        self.assertEqual(fila['P80'], 147.33)
+        self.assertEqual(fila['sample']['tag'], 'L1')
+
+    def test_sin_equipment_id_responde_400(self):
+        r = self.sincronizar(datos={})
+
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(AssaysPsi.objects.count(), 0)
+
+    def test_con_fecha_invalida_responde_400(self):
+        r = self.sincronizar(datos={'equipment_id': self.equipo.id, 'date': '31-02-2026'})
+
+        self.assertEqual(r.status_code, 400)
+
+    def test_un_equipo_sin_ip_responde_400_y_no_escribe(self):
+        with mock.patch('works4cdp.services.psi_syncer.PSI_EQUIPMENT_IP_MAP', {}):
+            r = self.client.post('/api/assayspsi/sync-equipment/',
+                                 {'equipment_id': self.equipo.id}, format='json')
+
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('IP', str(r.data))
+        self.assertEqual(AssaysPsi.objects.count(), 0)
+
+    def test_repetir_la_sincronizacion_no_duplica(self):
+        self.sincronizar()
+        r = self.sincronizar()
+
+        self.assertEqual(r.data['insertados'], 0)
+        self.assertEqual(r.data['repetidos'], 1)
+        self.assertEqual(AssaysPsi.objects.count(), 1)
+
+    def test_el_endpoint_de_los_courier_sigue_existiendo(self):
+        """La sincronización del PSI no toca la de los Courier."""
+        r = self.client.post('/api/assays/sync-equipment/', {}, format='json')
+        self.assertEqual(r.status_code, 400)  # pide equipment_id, pero la ruta vive

@@ -65,6 +65,26 @@ class CorrectiveTaskSerializer(serializers.ModelSerializer):
         model = CorrectiveTask
         fields = '__all__'
 
+    def validate(self, attrs):
+        """La fecha de término no puede ser anterior a la de reporte, que es la de inicio.
+
+        Se resuelve acá y no solo en el modal porque la API la escriben el modal de Tareas
+        Correctivas, la grilla de esa misma vista y cualquier cliente externo. El mismo día está
+        permitido: una correctiva puede empezar y terminar en la jornada.
+
+        En un PATCH que trae solo una de las dos fechas, la otra se toma del registro guardado, así
+        que mover la fecha de reporte más allá del término también se rechaza.
+        """
+        inicio = attrs.get('creation_date', getattr(self.instance, 'creation_date', None))
+        termino = attrs.get('completion_date', getattr(self.instance, 'completion_date', None))
+        if inicio and termino and termino < inicio:
+            raise serializers.ValidationError({
+                'completion_date': (
+                    f'La fecha de término ({termino}) no puede ser anterior a la fecha de reporte ({inicio}).'
+                )
+            })
+        return attrs
+
 class TaskPSerializer(serializers.ModelSerializer):
     # En vista STasksViews.vue, el frontend espera que 'task' sea un objeto para ver su nombre (task.name)
     # y en otras partes lo maneja como ID.

@@ -10,7 +10,13 @@
       <h2 class="month-title">{{ monthNames[currentMonth] }} {{ currentYear }}</h2>
       <!-- Botón para avanzar un mes -->
       <button @click="nextMonth" class="nav-btn">Mes Siguiente &raquo;</button>
+      <!-- Gantt de las correctivas del mes que se está viendo -->
+      <button @click="abrirGanttMes" class="gantt-btn" title="Gantt de las tareas correctivas de este mes">
+        📊 Gantt de correctivas
+      </button>
     </div>
+
+    <GanttCorrectivasModal :desde="ganttDesde" :hasta="ganttHasta" @close="cerrarGantt" />
 
     <!-- Grilla del calendario -->
     <div class="calendar-grid">
@@ -52,6 +58,23 @@
       <div class="modal-content">
         <div class="modal-header">
           <h3>Tareas para el día: {{ selectedDate }}</h3>
+          <!-- Conteo del día: con decenas de tareas en la grilla, el operador necesita ver de un
+               golpe cuántas le quedan pendientes sin ir contando filas. -->
+          <div class="modal-resumen" v-if="resumenDelDia.total > 0">
+            <span class="resumen-chip">{{ resumenDelDia.total }} tareas</span>
+            <span class="resumen-chip chip-p" :title="'Pendientes (P)'">P: {{ resumenDelDia.pendientes }}</span>
+            <span class="resumen-chip chip-r" :title="'Realizadas (R)'">R: {{ resumenDelDia.realizadas }}</span>
+            <span class="resumen-chip chip-x" v-if="resumenDelDia.deshabilitadas > 0" :title="'Deshabilitadas (X)'">
+              X: {{ resumenDelDia.deshabilitadas }}
+            </span>
+            <span class="resumen-chip chip-c" v-if="resumenDelDia.correctivas > 0" :title="'Correctivas, marcadas con [C]'">
+              [C]: {{ resumenDelDia.correctivas }}
+            </span>
+          </div>
+          <button @click="abrirGanttSemana" class="gantt-btn gantt-btn-modal"
+                  title="Gantt de las correctivas de la semana de este día">
+            📊 Gantt de la semana
+          </button>
           <button @click="closeModal" class="close-btn" title="Cerrar modal">&times;</button>
         </div>
         <div class="modal-body">
@@ -60,11 +83,26 @@
             :headers="headers"
             :data="gridData"
             :columnsConfig="dashboardConfig"
+            :allowDuplicate="false"
             @save="handleSaveFromGrid"
+            @cellDblClick="abrirOrdenDeTrabajo"
           />
         </div>
       </div>
     </div>
+
+    <!-- MODAL DE LA ORDEN DE TRABAJO (el mismo de Tareas Programadas) -->
+    <!-- Se abre con doble clic en la columna Tarea y permite mover la fecha planificada, registrar
+         la fecha de término y reprogramar, tanto en correctivas como en preventivas. -->
+    <TaskPModal
+      :item="ordenAbierta"
+      :estados="estadosList"
+      :grupos="gruposList"
+      :descripcion="ordenDescripcion"
+      :ubicacion="ordenUbicacion"
+      @close="ordenAbierta = null"
+      @saved="ordenGuardada"
+    />
 
     <!-- Superposición (Overlay) que indica que el sistema está cargando datos de la red -->
     <div v-if="loading" class="loading-overlay">Cargando información del día...</div>
@@ -81,6 +119,10 @@ import { ref, computed, onMounted, watch } from 'vue';
 import { api } from '../../api';
 // Importación del componente de tabla editable (ExcelGrid)
 import ExcelGrid from '../../components/ExcelGrid.vue';
+// Modal de la orden de trabajo (TaskP), el mismo que usa la vista de Tareas Programadas
+import TaskPModal from '../../components/TaskPModal.vue';
+// Gantt de correctivas, el mismo gráfico que el PDF A3
+import GanttCorrectivasModal from '../../components/GanttCorrectivasModal.vue';
 // Importación del composable global que administra estados de carga y error automáticamente
 import { useApi } from '../../composables/useApi';
 
@@ -295,8 +337,36 @@ const headers = ['Planta', 'Área', 'Sistema', 'Equipo', 'Tarea', 'Turno', 'Esta
 // Array reactivo que albergará la matriz de celdas a mostrar
 const gridData = ref([]);
 
+// Conteo del día para la cabecera del modal. Se saltean las filas de resumen (isSummary), que no son
+// tareas. La columna 6 es el Estado ('1' = R, '2' = P, '3' = X) y la 4 la descripción, que lleva el
+// prefijo [C] cuando es una correctiva.
+const resumenDelDia = computed(() => {
+  const tareas = gridData.value.filter((fila) => !fila.isSummary);
+  const cuentaEstado = (valor) => tareas.filter((fila) => String(fila[6]) === valor).length;
+  return {
+    total: tareas.length,
+    realizadas: cuentaEstado('1'),
+    pendientes: cuentaEstado('2'),
+    deshabilitadas: cuentaEstado('3'),
+    correctivas: tareas.filter((fila) => String(fila[4] || '').startsWith('[C]')).length,
+  };
+});
+
 // Configuración específica de la columna 'Estado' (índice 6) para que sea un selector R/P/X
+// Al habilitar edición, lo único que se edita en la grilla es el Estado: el resto son datos de otras
+// tablas (jerarquía del equipo, descripción de la tarea) que este guardado no manda a la API, así
+// que escribirlos solo haría perder el cambio al recargar. La tarea se edita en el modal de la orden
+// de trabajo, con doble clic en la columna Tarea.
 const dashboardConfig = {
+  0: { readOnly: true },
+  1: { readOnly: true },
+  2: { readOnly: true },
+  3: { readOnly: true },
+  // La descripción del incidente no entra en una línea (las correctivas llegan con el detalle
+  // completo). Con wrap se reparte en varias líneas y la fila crece; el ancho queda fijo para que
+  // no se coma el espacio de las demás columnas.
+  4: { readOnly: true, wrap: true, width: 420 },
+  5: { readOnly: true },
   6: { type: 'select', options: [{ label: 'R', value: '1' }, { label: 'P', value: '2' }, { label: 'X', value: '3' }] }
 };
 
@@ -315,6 +385,8 @@ const handleSelectDay = async (dayObj) => {
   
   // Establece el día escogido en formato string
   selectedDate.value = dayObj.dateStr;
+  // Se recuerda el día para poder recargar la grilla después de guardar en el modal
+  diaAbierto.value = dayObj;
   
   // Envuelve la petición HTTP en execute para mostrar el spinner y atajar errores
   await execute(async () => {
@@ -482,9 +554,90 @@ const handleSaveFromGrid = async (updatedLocalGrid) => {
   }
 };
 
+// --- GANTT DE CORRECTIVAS ---
+const ganttDesde = ref(null);
+const ganttHasta = ref(null);
+
+const iso = (f) => `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, '0')}-${String(f.getDate()).padStart(2, '0')}`;
+
+// Desde la cabecera: todo el mes que se está viendo.
+const abrirGanttMes = () => {
+  ganttDesde.value = iso(new Date(currentYear.value, currentMonth.value, 1));
+  ganttHasta.value = iso(new Date(currentYear.value, currentMonth.value + 1, 0));
+};
+
+// Desde el modal del día: la semana (lunes a domingo) a la que pertenece ese día, que es el rango
+// con el que el Gantt se lee mejor.
+const abrirGanttSemana = () => {
+  if (!selectedDate.value) return;
+  const [a, m, d] = selectedDate.value.split('-').map(Number);
+  const dia = new Date(a, m - 1, d);
+  const lunes = new Date(dia);
+  lunes.setDate(dia.getDate() - ((dia.getDay() + 6) % 7));
+  const domingo = new Date(lunes);
+  domingo.setDate(lunes.getDate() + 6);
+  ganttDesde.value = iso(lunes);
+  ganttHasta.value = iso(domingo);
+};
+
+const cerrarGantt = () => { ganttDesde.value = null; ganttHasta.value = null; };
+
+// --- MODAL DE LA ORDEN DE TRABAJO (TaskP) ---
+// Índice de la columna 'Tarea' en headers: es la única que abre el modal.
+const COL_TAREA = 4;
+
+const diaAbierto = ref(null);
+const ordenAbierta = ref(null);        // registro de TaskP que muestra el modal (null = cerrado)
+const ordenDescripcion = ref('');
+const ordenUbicacion = ref('');
+const estadosList = ref([]);
+const gruposList = ref([]);
+
+// Listas para los desplegables del modal. Se piden una sola vez.
+const cargarListasDelModal = async () => {
+  if (estadosList.value.length > 0) return;
+  try {
+    const [estadosRes, gruposRes] = await Promise.all([
+      api.get('estados/', { params: { page_size: 10000 } }),
+      api.get('userp/', { params: { page_size: 10000 } }),
+    ]);
+    estadosList.value = estadosRes.data.results || estadosRes.data || [];
+    gruposList.value = gruposRes.data.results || gruposRes.data || [];
+  } catch (e) {
+    console.error('No se pudieron cargar los estados o los grupos del modal:', e);
+  }
+};
+
+// Doble clic en la grilla: solo la columna Tarea abre la orden de trabajo.
+const abrirOrdenDeTrabajo = async ({ colIndex, row }) => {
+  if (colIndex !== COL_TAREA || !row || row.isSummary) return;
+  const taskPId = row._taskId;
+  if (!taskPId) return;
+
+  // La grilla se arma con /weekly-tasks/, que devuelve los datos ya aplanados. El modal necesita el
+  // registro de TaskP completo (con task, corrective_task, estado y group anidados).
+  await execute(async () => {
+    const { data } = await api.get(`taskp/${taskPId}/`);
+    await cargarListasDelModal();
+    ordenDescripcion.value = String(row[COL_TAREA] || '');
+    ordenUbicacion.value = [row[0], row[1], row[2], row[3]].filter(Boolean).join(' / ');
+    ordenAbierta.value = data;
+  }, 'No se pudo abrir la orden de trabajo.');
+};
+
+// Al guardar en el modal se recarga el día: la fecha planificada pudo haber cambiado y la tarea ya
+// no pertenecer a este día.
+const ordenGuardada = async () => {
+  ordenAbierta.value = null;
+  if (diaAbierto.value) await handleSelectDay(diaAbierto.value);
+  await fetchMonthData();
+};
+
 const closeModal = () => {
   selectedDate.value = null;
   gridData.value = [];
+  ordenAbierta.value = null;
+  diaAbierto.value = null;
 };
 </script>
 
@@ -511,6 +664,20 @@ const closeModal = () => {
   font-weight: bold;
   color: #343a40;
 }
+.gantt-btn {
+  background-color: #0d6efd;
+  color: #ffffff;
+  border: none;
+  padding: 8px 14px;
+  border-radius: 6px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gantt-btn:hover { background-color: #0b5ed7; }
+
+.gantt-btn-modal { margin-left: auto; margin-right: 12px; font-size: 0.8rem; padding: 6px 12px; }
+
 .nav-btn {
   padding: 8px 16px;
   background-color: #007bff;
@@ -640,9 +807,12 @@ const closeModal = () => {
 .modal-content {
   background: #ffffff;
   border-radius: 12px;
-  width: 95%;
-  max-width: 1500px;
-  height: 85vh;
+  /* Antes 95% / 1500px / 85vh. La grilla del día pasó a tener decenas de filas (una parada de
+     planta son 47 correctivas en un día) y la descripción del incidente ocupa varias líneas, así
+     que el modal usa ahora casi toda la pantalla. */
+  width: 98%;
+  max-width: none;
+  height: 94vh;
   display: flex;
   flex-direction: column;
   box-shadow: 0 15px 35px rgba(0, 0, 0, 0.25);
@@ -666,6 +836,30 @@ const closeModal = () => {
   color: #212529;
   font-weight: 600;
 }
+
+/* Chips de conteo del día en la cabecera del modal */
+.modal-resumen {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+  margin-right: 16px;
+}
+
+.resumen-chip {
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background-color: #e9ecef;
+  color: #495057;
+  white-space: nowrap;
+}
+
+.resumen-chip.chip-p { background-color: #fff3cd; color: #856404; }
+.resumen-chip.chip-r { background-color: #d4edda; color: #155724; }
+.resumen-chip.chip-x { background-color: #e2e3e5; color: #41464b; }
+.resumen-chip.chip-c { background-color: #cfe2ff; color: #084298; }
 
 .close-btn {
   background: none;

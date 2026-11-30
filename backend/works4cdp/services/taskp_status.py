@@ -19,7 +19,13 @@ from typing import Any, Dict, Iterable, List
 from django.db import transaction
 from django.utils import timezone
 
-from works4cdp.models import Estado, TaskP, estado_es_realizado
+from works4cdp.models import (
+    Estado,
+    TaskP,
+    estado_es_deshabilitado,
+    estado_es_pendiente,
+    estado_es_realizado,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +36,66 @@ class EstadoInvalido(ValueError):
 def es_realizado(estado: Estado) -> bool:
     """True si ese Estado es 'realizado'. La regla vive en models.estado_es_realizado."""
     return estado_es_realizado(estado.estado_nombre)
+
+
+@transaction.atomic
+def deshabilitar_hermanas_pendientes(tarea: TaskP) -> List[int]:
+    """Al reportar una correctiva como realizada, deshabilita sus otras instancias pendientes.
+
+    Por qué: una correctiva de parada de planta se agenda en varios días porque no se sabe cuál de
+    ellos se va a usar (las 47 del 17 al 20 de noviembre de 2026 son el caso). Reportada en uno de
+    esos días, los demás no se van a ejecutar: pasan a D en lugar de quedar pendientes para siempre
+    y contar como atrasados.
+
+    Se tocan las pendientes de CUALQUIER fecha, anterior o posterior, y no solo las de después. Si
+    la tarea se hizo el 19, los días 17 y 18 tampoco se van a ejecutar ya.
+
+    Una tarea que llevó VARIOS días se marca con un R por cada día trabajado: esta regla no estorba,
+    porque pasar una instancia de D a R está permitido y lo único que mira es si está en P. Marcar
+    el 18 y después el 19 deja 17=D, 18=R, 19=R, 20=D.
+    Por eso los días anteriores NO pasan a R automáticamente: el sistema no puede saber en cuáles se
+    trabajó, y ponerlos en R inventaría trabajo que nadie hizo. Lo marca el operador.
+
+    Alcance a propósito acotado:
+      - Solo instancias de correctivas. Una preventiva se repite por frecuencia y sus ocurrencias
+        siguientes siguen siendo válidas después de hacer una.
+      - Solo las que están en P. Una que ya está en R (otro día trabajado) no se pisa.
+
+    Devuelve los ids que pasó a D.
+    """
+    if not tarea.corrective_task_id:
+        return []
+
+    deshabilitado = next(
+        (e for e in Estado.objects.all() if estado_es_deshabilitado(e.estado_nombre)), None
+    )
+    if deshabilitado is None:
+        # Sin estado D no se puede hacer nada; no es motivo para abortar el cambio de la tarea.
+        logger.warning("No existe un Estado 'D' (deshabilitado): no se deshabilitan posteriores")
+        return []
+
+    hermanas = (TaskP.objects
+                .select_for_update()
+                .select_related('estado')
+                .filter(corrective_task_id=tarea.corrective_task_id)
+                .exclude(pk=tarea.pk))
+
+    deshabilitadas = []
+    for otra in hermanas:
+        if otra.estado_id == deshabilitado.id:
+            continue
+        if not estado_es_pendiente(otra.estado.estado_nombre):
+            continue
+        otra.estado = deshabilitado
+        otra.save(update_fields=['estado', 'updated_at'])
+        deshabilitadas.append(otra.id)
+
+    if deshabilitadas:
+        logger.info(
+            "Correctiva %s realizada el %s: %s instancia(s) pendiente(s) a D %s",
+            tarea.corrective_task_id, tarea.date, len(deshabilitadas), deshabilitadas,
+        )
+    return deshabilitadas
 
 
 def _normalizar(updates: Iterable[Dict[str, Any]]) -> List[Dict[str, int]]:
@@ -67,7 +133,7 @@ def aplicar_cambios_estado(updates: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     tareas = TaskP.objects.select_for_update().select_related('estado').in_bulk(ids)
     no_encontradas = sorted(set(ids) - set(tareas))
 
-    cambiadas, sin_cambio, realizadas = 0, 0, []
+    cambiadas, sin_cambio, realizadas, deshabilitadas = 0, 0, [], []
     for item in normalizados:
         tarea = tareas.get(item['id'])
         if tarea is None:
@@ -91,11 +157,17 @@ def aplicar_cambios_estado(updates: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         tarea.save(update_fields=campos)
         cambiadas += 1
 
+        # Una correctiva agendada varios días (parada de planta): al reportarse en uno, los demás
+        # días pendientes ya no se van a ejecutar.
+        if es_realizado(nuevo):
+            deshabilitadas.extend(deshabilitar_hermanas_pendientes(tarea))
+
     resumen = {
         'cambiadas': cambiadas,
         'sin_cambio': sin_cambio,
         'no_encontradas': no_encontradas,
         'realizadas': realizadas,
+        'deshabilitadas': deshabilitadas,
     }
     if no_encontradas:
         logger.warning("Cambio de estado con ids inexistentes: %s", no_encontradas)

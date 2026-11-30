@@ -201,12 +201,29 @@
               </div>
 
               <div class="form-row">
-                <!-- Fecha de Reporte -->
+                <!-- Fecha de Reporte: es la fecha de INICIO de la correctiva. Se deja tal cual. -->
                 <div class="form-group required">
-                  <label for="modal-date">Fecha de Reporte (*):</label>
+                  <label for="modal-date">Fecha de Reporte / Inicio (*):</label>
                   <input id="modal-date" type="date" v-model="form.creation_date" class="form-control" required />
                 </div>
 
+                <!-- Fecha de Término: cuándo se terminó el trabajo. Vacía = correctiva abierta. -->
+                <div class="form-group">
+                  <label for="modal-completion-date">Fecha de Término:</label>
+                  <input
+                    id="modal-completion-date"
+                    type="date"
+                    v-model="form.completion_date"
+                    class="form-control"
+                    :min="form.creation_date || null"
+                  />
+                  <small class="help-text">
+                    Dejar vacía si la tarea sigue abierta. No puede ser anterior a la fecha de reporte.
+                  </small>
+                </div>
+              </div>
+
+              <div class="form-row">
                 <!-- Usuario Reportante -->
                 <div class="form-group required">
                   <label for="modal-user">Reportado por (*):</label>
@@ -285,7 +302,8 @@ const headers = [
   'Fecha Reporte', 
   'Criticidad', 
   'Reportado por', 
-  'Turno'
+  'Turno',
+  'Fecha Término'
 ];
 
 // Mapeamos las claves de datos correspondientes a los campos del modelo CorrectiveTask y de la jerarquía
@@ -302,7 +320,8 @@ const colKeys = [
   'creation_date', 
   'priority', 
   'created_by_user', 
-  'turno'
+  'turno',
+  'completion_date'
 ];
 // Campo de la API que corresponde a cada columna de la grilla (por índice).
 const colToField = colKeys;
@@ -370,6 +389,7 @@ const form = ref({
   equipment: '',
   description: '',
   creation_date: new Date().toISOString().substring(0, 10),
+  completion_date: '',
   priority: 2,
   created_by_user: '',
   root_cause: '',
@@ -540,7 +560,8 @@ const loadData = async (page = 1) => {
         t.creation_date || '',
         t.priority || '',
         userId,
-        t.turno || ''
+        t.turno || '',
+        t.completion_date || ''
       ];
     });
   }, 'Error al consultar la lista de tareas correctivas desde el servidor.');
@@ -616,6 +637,18 @@ const handleSaveFromGrid = async (updatedGrid) => {
     if (!userVal || String(userVal).trim() === '') {
       alert(`No se puede guardar: Debe seleccionar un "Reportado por" en la fila ${i + 1}.`);
       return;
+    }
+    // Fecha de término (columna 13): opcional, pero con formato y no anterior al reporte.
+    const endVal = String(updatedGrid[i][13] ?? '').trim();
+    if (endVal !== '') {
+      if (!dateRegex.test(endVal)) {
+        alert(`No se puede guardar: La "Fecha Término" en la fila ${i + 1} debe tener formato YYYY-MM-DD.`);
+        return;
+      }
+      if (endVal < String(dateVal).trim()) {
+        alert(`No se puede guardar: La "Fecha Término" en la fila ${i + 1} es anterior a la "Fecha Reporte".`);
+        return;
+      }
     }
   }
 
@@ -720,6 +753,7 @@ const populateFormWithTask = (taskObj) => {
     equipment: eqId || '',
     description: taskObj.description || '',
     creation_date: taskObj.creation_date || new Date().toISOString().substring(0, 10),
+    completion_date: taskObj.completion_date || '',
     priority: taskObj.priority || 2,
     created_by_user: userId || (usersList.value.length > 0 ? usersList.value[0].id : ''),
     root_cause: taskObj.root_cause || '',
@@ -741,6 +775,7 @@ const openCreateModal = () => {
     equipment: '',
     description: '',
     creation_date: new Date().toISOString().substring(0, 10),
+  completion_date: '',
     priority: 2,
     created_by_user: usersList.value.length > 0 ? usersList.value[0].id : '',
     root_cause: '',
@@ -793,6 +828,11 @@ const saveTaskFromModal = async () => {
     alert('Debe indicar qué usuario reportó el incidente.');
     return;
   }
+  // La fecha de término es opcional (correctiva abierta), pero no puede ser anterior al reporte.
+  if (form.value.completion_date && form.value.completion_date < form.value.creation_date) {
+    alert('La fecha de término no puede ser anterior a la fecha de reporte.');
+    return;
+  }
 
   // Validación de creación automática de registro en el catálogo si se eligió la opción final
   if (form.value.task_catalog === '__NEW_CATALOG__') {
@@ -827,6 +867,7 @@ const saveTaskFromModal = async () => {
         equipment: form.value.equipment,
         description: form.value.description.trim(),
         creation_date: form.value.creation_date,
+        completion_date: form.value.completion_date || null,
         priority: Number(form.value.priority),
         created_by_user: form.value.created_by_user,
         root_cause: form.value.root_cause ? form.value.root_cause.trim() : null,
@@ -847,7 +888,15 @@ const saveTaskFromModal = async () => {
       await loadData(currentPage.value);
     });
   } catch (e) {
-    alert('Error al procesar la solicitud en el servidor. Verifique los datos o si el nombre del catálogo ya existe.');
+    // Si la API explicó qué campo rechazó (por ejemplo la fecha de término anterior al reporte), se
+    // muestra ese detalle: el aviso genérico dejaba al operador sin saber qué corregir.
+    const detalle = e?.response?.data;
+    const mensajes = detalle && typeof detalle === 'object'
+      ? Object.entries(detalle).map(([campo, valor]) => `${campo}: ${[].concat(valor).join(' ')}`)
+      : [];
+    alert(mensajes.length > 0
+      ? `No se pudo guardar:\n\n${mensajes.join('\n')}`
+      : 'Error al procesar la solicitud en el servidor. Verifique los datos o si el nombre del catálogo ya existe.');
   } finally {
     modalSaving.value = false;
   }

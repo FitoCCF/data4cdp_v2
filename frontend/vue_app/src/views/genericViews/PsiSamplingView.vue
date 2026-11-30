@@ -26,6 +26,17 @@
         <span class="report-version">Versión {{ VERSION }}</span>
       </div>
       <div class="toolbar-actions">
+        <!-- Igual que el botón de los Courier: trae del analizador lo que todavía no está. -->
+        <button
+          type="button"
+          class="btn-toolbar btn-sync"
+          :disabled="loading || sincronizando || !selectedEquipment"
+          @click="sincronizarConPsi"
+          title="Leer el analizador PSI y traer los granulométricos que falten para la fecha elegida"
+        >
+          <span class="btn-icon">{{ sincronizando ? '⏳' : '🔄' }}</span>
+          {{ sincronizando ? 'Consultando analizador…' : 'Sincronizar API PSI' }}
+        </button>
         <button
           type="button"
           class="btn-toolbar btn-print"
@@ -410,6 +421,49 @@ const loadData = async () => {
 
 // --- Manejadores de eventos de ExcelGrid ---
 
+// --- SINCRONIZACIÓN CON EL ANALIZADOR ---
+// El PSI expone el servicio psi2dcs en http://<ip>:8082/api/data, sin credenciales (no hace falta
+// SSH). El backend lee ese servicio y guarda solo los registros que falten: nunca pisa los pesos ni
+// el laboratorio que carga el operador.
+const sincronizando = ref(false);
+
+const sincronizarConPsi = async () => {
+  if (!selectedEquipment.value || sincronizando.value) return;
+  sincronizando.value = true;
+  try {
+    const { data } = await api.post('assayspsi/sync-equipment/', {
+      equipment_id: selectedEquipment.value,
+      date: selectedDate.value || null,
+    });
+
+    if (data.ok === false) {
+      alert(`⚠️ No se pudo sincronizar.\n\n${data.error || 'El analizador no respondió.'}`);
+      return;
+    }
+
+    const partes = [
+      `✅ Analizador ${data.ip} (${data.equipo})`,
+      ``,
+      `Registros leídos: ${data.leidos}`,
+      `Nuevos guardados: ${data.insertados}`,
+      `Ya estaban: ${data.repetidos}`,
+    ];
+    if (data.omitidos) partes.push(`Omitidos: ${data.omitidos}`, ...(data.detalle || []).map((d) => `  · ${d}`));
+    if (data.fecha) partes.push(``, `Solo se importó la fecha ${data.fecha}.`);
+    if (data.insertados === 0 && data.repetidos > 0) {
+      partes.push(``, 'No hay nada nuevo para esta fecha.');
+    }
+    alert(partes.join('\n'));
+
+    await loadEnsayos();
+  } catch (err) {
+    const detalle = err?.response?.data?.error || err?.response?.data?.detail || err.message;
+    alert(`❌ Error al sincronizar con el analizador PSI.\n\n${detalle}`);
+  } finally {
+    sincronizando.value = false;
+  }
+};
+
 const handleSave = async (updatedGrid) => {
   // La SECCIÓN es obligatoria: sin ella la fila no pertenece a ningún equipo y desaparecería del
   // formato al recargar, porque el filtro por equipo se hace a través de la muestra.
@@ -583,6 +637,14 @@ const printReport = () => {
   transition: all 0.2s ease;
   border: 1px solid transparent;
 }
+
+.btn-sync {
+  background-color: #0d6efd;
+  color: #ffffff;
+  border-color: #0d6efd;
+}
+
+.btn-sync:hover:not(:disabled) { background-color: #0b5ed7; }
 
 .btn-print {
   background-color: #374151;

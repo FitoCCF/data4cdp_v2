@@ -11,8 +11,16 @@
         />
         <span class="info-year">Año: {{ currentYear }}</span>
       </div>
-      <button @click="exportToExcel" class="export-button">Descargar Excel</button>
+      <div class="barra-acciones">
+        <button @click="abrirGantt" class="gantt-button" title="Gantt de las tareas correctivas de esta semana">
+          📊 Ver Gantt de correctivas
+        </button>
+        <button @click="exportToExcel" class="export-button">Descargar Excel</button>
+      </div>
     </div>
+
+    <!-- Gantt de correctivas de la semana que se está viendo (solo lectura) -->
+    <GanttCorrectivasModal :desde="ganttDesde" :hasta="ganttHasta" @close="cerrarGantt" />
 
     <ExcelGrid
       :title="'Planificación Semanal de Tareas'"
@@ -20,7 +28,20 @@
       :headerGroups="headerGroups"
       :data="gridData"
       :columnsConfig="dashboardConfig"
+      :allowDuplicate="false"
       @save="handleSaveFromGrid"
+      @cellDblClick="abrirOrdenDeTrabajo"
+    />
+
+    <!-- MODAL DE LA ORDEN DE TRABAJO (el mismo de Tareas Programadas y del calendario mensual) -->
+    <TaskPModal
+      :item="ordenAbierta"
+      :estados="estadosList"
+      :grupos="gruposList"
+      :descripcion="ordenDescripcion"
+      :ubicacion="ordenUbicacion"
+      @close="ordenAbierta = null"
+      @saved="ordenGuardada"
     />
 
     <!-- GRÁFICO COMBINADO SVG (PERSONAL Y ESTADÍSTICA DE ACTIVIDADES) -->
@@ -117,6 +138,10 @@
 import { ref, onMounted, watch, reactive, computed } from 'vue';
 import { api } from '../../api'; // Ajustado según tu árbol
 import ExcelGrid from '../../components/ExcelGrid.vue'; // Subir dos niveles: genericViews -> views -> src/components
+// Modal de cierre / reprogramación de la orden de trabajo, compartido con Tareas Programadas
+import TaskPModal from '../../components/TaskPModal.vue';
+// Gantt de correctivas, el mismo gráfico que el PDF A3
+import GanttCorrectivasModal from '../../components/GanttCorrectivasModal.vue';
 import * as XLSX from 'xlsx';
 // Importamos la utilidad global para el manejo de las peticiones
 import { useApi } from '../../composables/useApi';
@@ -185,14 +210,31 @@ const headers = [
 ];
 
 // Mapeo para que las celdas de Estado sean selectores R/P/X
+// Al habilitar edición solo se editan las columnas de Estado: handleSaveFromGrid manda únicamente
+// esas (por `_taskIds`), así que escribir en el resto se perdía al recargar, sin ningún aviso.
 const dashboardConfig = {
-  6: { type: 'select', options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
-  8: { type: 'select', options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
-  10: { type: 'select', options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
-  12: { type: 'select', options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
-  14: { type: 'select', options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
-  16: { type: 'select', options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
-  18: { type: 'select', options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
+  0: { readOnly: true },
+  1: { readOnly: true },
+  2: { readOnly: true },
+  3: { readOnly: true },
+  // Ver el comentario de MonthlyCalendarView: la descripción del incidente necesita varias líneas.
+  // Acá el ancho es menor porque la grilla tiene 19 columnas (7 días x 2) y ya es ancha.
+  4: { readOnly: true, wrap: true, width: 360 },
+  // Las columnas de Turno (impares) son texto calculado; las de Estado (pares) son los desplegables.
+  5: { readOnly: true },
+  7: { readOnly: true },
+  9: { readOnly: true },
+  11: { readOnly: true },
+  13: { readOnly: true },
+  15: { readOnly: true },
+  17: { readOnly: true },
+  6: { type: 'select', hideEmptySelect: true, options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
+  8: { type: 'select', hideEmptySelect: true, options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
+  10: { type: 'select', hideEmptySelect: true, options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
+  12: { type: 'select', hideEmptySelect: true, options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
+  14: { type: 'select', hideEmptySelect: true, options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
+  16: { type: 'select', hideEmptySelect: true, options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
+  18: { type: 'select', hideEmptySelect: true, options: [{label: 'R', value: '1'}, {label: 'P', value: '2'}, {label: 'X', value: '3'}] },
 };
 
 // Función para calcular los 7 días (Lunes a Domingo) correspondientes a una semana de operación y año específicos.
@@ -538,6 +580,86 @@ const handleSaveFromGrid = async (updatedLocalGrid) => {
   }
 };
 
+// --- GANTT DE CORRECTIVAS ---
+// El rango es la semana que se está viendo: getDatesOfWeek ya devuelve los 7 días en YYYY-MM-DD.
+const ganttDesde = ref(null);
+const ganttHasta = ref(null);
+
+const abrirGantt = () => {
+  const fechas = getDatesOfWeek(semanaActiva.value, currentYear.value);
+  ganttDesde.value = fechas[0];
+  ganttHasta.value = fechas[fechas.length - 1];
+};
+const cerrarGantt = () => { ganttDesde.value = null; ganttHasta.value = null; };
+
+// --- MODAL DE LA ORDEN DE TRABAJO (TaskP) ---
+// Cada fila de esta grilla puede tener hasta 7 órdenes, una por día (ver `_taskIds`), así que el
+// modal se abre desde la celda del Estado de un día: es la única que identifica una sola orden.
+// Desde la columna Tarea se abre solo si la fila tiene una única orden.
+const COL_TAREA = 4;
+const COLS_ESTADO = [6, 8, 10, 12, 14, 16, 18];
+
+const ordenAbierta = ref(null);
+const ordenDescripcion = ref('');
+const ordenUbicacion = ref('');
+const estadosList = ref([]);
+const gruposList = ref([]);
+
+// Listas para los desplegables del modal. Se piden una sola vez.
+const cargarListasDelModal = async () => {
+  if (estadosList.value.length > 0) return;
+  try {
+    const [estadosRes, gruposRes] = await Promise.all([
+      api.get('estados/', { params: { page_size: 10000 } }),
+      api.get('userp/', { params: { page_size: 10000 } }),
+    ]);
+    estadosList.value = estadosRes.data.results || estadosRes.data || [];
+    gruposList.value = gruposRes.data.results || gruposRes.data || [];
+  } catch (e) {
+    console.error('No se pudieron cargar los estados o los grupos del modal:', e);
+  }
+};
+
+// Devuelve el id de la orden que corresponde a la celda del doble clic, o null.
+const ordenDeLaCelda = (colIndex, row) => {
+  const ids = row._taskIds || {};
+  if (COLS_ESTADO.includes(colIndex)) return ids[colIndex] || null;
+  if (colIndex === COL_TAREA) {
+    const unicos = Object.values(ids).filter(Boolean);
+    return unicos.length === 1 ? unicos[0] : null;
+  }
+  return null;
+};
+
+const abrirOrdenDeTrabajo = async ({ colIndex, row }) => {
+  if (!row || row.isSummary) return;
+  if (!COLS_ESTADO.includes(colIndex) && colIndex !== COL_TAREA) return;
+
+  const taskPId = ordenDeLaCelda(colIndex, row);
+  if (!taskPId) {
+    // Un día sin tarea no tiene orden; y en la columna Tarea con varios días programados no se
+    // puede saber cuál se quiere abrir.
+    if (colIndex === COL_TAREA && Object.values(row._taskIds || {}).filter(Boolean).length > 1) {
+      alert('Esta tarea está programada en varios días. Haga doble clic en el Estado del día que quiere gestionar.');
+    }
+    return;
+  }
+
+  await execute(async () => {
+    const { data } = await api.get(`taskp/${taskPId}/`);
+    await cargarListasDelModal();
+    ordenDescripcion.value = String(row[COL_TAREA] || '');
+    ordenUbicacion.value = [row[0], row[1], row[2], row[3]].filter(Boolean).join(' / ');
+    ordenAbierta.value = data;
+  }, 'No se pudo abrir la orden de trabajo.');
+};
+
+// Al guardar en el modal se recarga la semana: la fecha planificada pudo haber cambiado.
+const ordenGuardada = async () => {
+  ordenAbierta.value = null;
+  await cargarDatos();
+};
+
 const exportToExcel = () => {
   const wb = XLSX.utils.book_new();
   const wsData = [];
@@ -675,6 +797,20 @@ onMounted(cargarDatos);
   color: #6c757d;
   font-size: 0.9rem;
 }
+.barra-acciones { display: flex; gap: 10px; align-items: center; }
+
+.gantt-button {
+  background-color: #0d6efd;
+  color: #ffffff;
+  border: none;
+  padding: 8px 14px;
+  border-radius: 6px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gantt-button:hover { background-color: #0b5ed7; }
+
 .export-button {
   padding: 6px 12px;
   background-color: #198754; /* Verde Bootstrap */

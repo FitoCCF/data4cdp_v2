@@ -856,3 +856,187 @@ Sin decidir.
 5. En el Excel, `Q6:W6` está en blanco (parece un rótulo de DEPARTAMENTO/ÁREA borrado). La vista sí
    dibuja ese rótulo, igual que el formato de Courier.
 6. La vista **no se verificó visualmente**: las pruebas pasan y compila, pero nadie la vio renderizada.
+
+## 2026-11-12 — Correctivas en el calendario, Gantt y sincronización del PSI de Molienda C1
+
+### Hecho — ExcelGrid (lo heredan las 16 vistas)
+- **`columnsConfig[c].readOnly` ahora se respeta.** Varias vistas ya lo pasaban y la grilla no lo
+  miraba: al habilitar edición se podía escribir encima de datos que el guardado no manda, y el
+  cambio se perdía al recargar sin ningún aviso. Vale para la edición a mano, el pegado, F2 y el
+  autollenado; una columna de desplegable marcada así muestra la etiqueta en vez del `select`.
+- **Duplicar fila** (`Duplicar (n)`, junto a `Eliminar`): copia cada fila seleccionada justo debajo
+  como registro NUEVO. La columna 0 (id en base) sale vacía — si se copiara, el guardado haría PUT
+  y la copia pisaría el original. Las columnas con `seriesCheck` (códigos de serie) salen en blanco;
+  se fuerza con `duplicable: true` y se vacía cualquier otra con `duplicable: false`. No copia
+  `_taskId`, `_taskIds` ni `isSummary`. Apagado con `allowDuplicate=false` en los dos calendarios,
+  cuyas filas son matrices de celdas que apuntan a otros registros, no registros.
+- **F2 entra a editar la celda activa** con el cursor al final del valor, como en Excel. Al navegar
+  con las flechas el navegador deja el cursor al principio y lo escrito quedaba delante del valor
+  viejo. No aplica en la columna del id, en una calculada bloqueada, en filas de resumen ni en modo
+  lectura; en una columna de desplegable enfoca el `select`.
+- **`wrap` y `width` por columna**, y el contenido de la celda como tooltip. Las celdas tienen
+  `overflow: hidden; white-space: nowrap` y el ancho automático topea en 400 px, así que una
+  descripción larga se cortaba en seco y no había forma de leerla.
+- **`hideEmptySelect`**: en el calendario semanal, los días sin tarea programada mostraban igual el
+  selector R/P/X e invitaban a marcar un estado que no se guardaba (el guardado va por `_taskIds`).
+  Ahora quedan vacíos, con rayado tenue, tooltip "Sin tarea programada", y tampoco se llenan pegando.
+- **`cellDblClick`** agrega la columna al doble clic (`rowDblClick` se sigue emitiendo igual).
+
+### Hecho — correctivas en los dos calendarios
+- **Las correctivas nunca llegaban al calendario.** Los dos leen `works4cdp_taskp` y nada creaba las
+  instancias: ni señal, ni comando, ni la pantalla de Tareas Programadas, que no permite elegir una
+  correctiva. Había 51 correctivas cargadas y nunca vistas.
+- **`CorrectiveTask.completion_date`** (migración **0021**, aditiva y nullable, ya aplicada). La de
+  reporte (`creation_date`) es la de inicio y quedó igual. Con las dos fechas, el rango de días es un
+  dato del registro y la programación se puede automatizar sin adivinar.
+- **`services/correctivas.sincronizar_instancias`**, enganchado en `perform_create` y
+  `perform_update` de `CorrectiveTaskViewSet`: una instancia de TaskP por cada día del rango.
+  Sin fecha de término se asegura el día del reporte y **no se borra ningún otro día**. Con las dos
+  fechas sí se poda, pero solo lo que está en P: un día en R es trabajo reportado y uno en D lo
+  deshabilitó alguien. Tope de 366 días.
+- **`services/calendario.py`**: el nombre del día en castellano y el contador de semana desde 1963
+  (`week = (año ISO − 1963) × 52 + 6 + semana ISO`) solo existían en el frontend. Comprobado contra
+  los datos: 2026 ISO 47 → 3329, ISO 46 → 3328, 2025 ISO 1 → 3231. `year` es el año del calendario.
+- **Al pasar una correctiva a R, sus demás instancias pendientes pasan a D**
+  (`taskp_status.deshabilitar_hermanas_pendientes`), por los dos caminos: el POST de la vista semanal
+  y el PUT de la grilla. Una tarea hecha en varios días se marca con un R por día: pasar de D a R
+  está permitido y la regla solo mira las que están en P.
+- **Tareas Programadas** resolvía el equipo solo por la plantilla y caía en `item.equipment`, un
+  campo que `TaskP` no tiene: toda fila de correctiva salía sin planta, área, sistema ni equipo. Se
+  agregaron además las columnas calculadas **Tipo** (Preventiva / Correctiva / Sin origen) y
+  **Tarea Correctiva**, al final para no mover los índices de `gridConfig`.
+- **`components/TaskPModal.vue`**: el modal de cierre y reprogramación salió de `STasksViews.vue`
+  con su estilo intacto y lo usan tres vistas. **Estaba roto**: su PUT no mandaba `year`, `week`,
+  `day` ni `date`, que son obligatorios, así que devolvía 400 siempre. Ahora los manda, la **fecha
+  planificada es editable** y al cambiarla se recalculan día, semana y año.
+- El modal se abre con doble clic en la columna Tarea (mensual) y en el Estado de un día (semanal,
+  donde una fila tiene hasta 7 órdenes y solo esa celda identifica una).
+
+### Hecho — Gantt de correctivas
+- **`components/GanttCorrectivasModal.vue`**, de solo lectura, abierto desde la vista semanal (la
+  semana activa) y desde la mensual (el mes, o la semana del día abierto). Una fila por correctiva,
+  una celda por día, agrupadas por planta · área · sistema, con botón Actualizar y hora de la última
+  lectura. Clic en una tarea o en un día abre el detalle completo sin salir del gráfico.
+- **Columna de categoría**: la descripción dice dónde, no qué. La categoría sale de la DESCRIPCIÓN
+  del catálogo ("Cambio/Instalación de Switch Industrial"); su `name` es un código ("Cambio 036").
+- **`utils/resumenTarea.js`**: corta en el último separador fuerte que entre en el límite, ignorando
+  uno que deje un trozo inútil (si no, las diez tareas que empiezan con "Sección N° 05:" se resumían
+  todas igual). Medido: resume 23 de 159; etiqueta promedio 45 caracteres.
+- **PDF A3 horizontal** con el mismo gráfico: `../data4cdpv1_local/scripts/gantt_correctivas_pdf.py`
+  (matplotlib, vectorial, una hoja). El validador de paletas marca los tres rellenos de estado como
+  indistinguibles (peor par ΔE 3.8 con visión normal, y en blanco y negro son el mismo tono), así que
+  cada celda lleva **la letra del estado**, borde propio y trama en las deshabilitadas.
+- `frontend/vue_app/public/gantt-test.html`: el prototipo que sirvió para acordar el diseño. **Está
+  en `public/`, así que `vite build` lo copia al `dist/`**: conviene borrarlo o moverlo.
+
+### Hecho — sincronización del PSI de Molienda C1
+- **No se usa SSH.** El analizador (192.168.59.101) tiene abiertos el 22, el 80, el 502 y el **8082**,
+  donde corre `psi2dcs` — el mismo servicio del PSI de C2. Expone `GET /api/data` **sin
+  credenciales**, así que no hay ninguna contraseña que guardar.
+- **`services/psi_syncer.py`** con el patrón de `clb_syncer`: cliente HTTP con timeout y reintentos,
+  transformador que valida cada campo, y servicio que inserta solo lo que falta. Endpoint
+  `POST /api/assayspsi/sync-equipment/` y botón **Sincronizar API PSI** en la vista de muestreo.
+- Mapeo: `id → instance`, `fecha → date`, `hora → time`, `linea → muestra (tag Ln)`,
+  `promedio → aAvg`, `desviacion → aSD`, `densidad → aDensity`, `solidos_pct → aSol`,
+  `m48..m200 → aP48..aP200`, `p80 → P80`. Las columnas de peso y de laboratorio no se tocan nunca, y
+  una fila existente no se pisa: se deduplica por muestra + fecha + hora y por muestra + `instance`.
+- La IP vive en `PSI_EQUIPMENT_IP_MAP` y se puede sobreescribir con `PSI_IP_<id>`.
+- **Cargados 100 registros reales** (ids 1579 a 1678, del 19/09 al 10/11), visibles en la vista.
+
+### Datos que se tocaron en `mydb`
+- **47 correctivas de la parada de planta** programadas del 17 al 20 de noviembre (188 instancias),
+  y **8 correctivas nuevas** (ids 81-88) programadas según sus fechas (22 instancias).
+- **Se perdieron y se repusieron 117 órdenes de trabajo.** La primera versión de la sincronización
+  trataba "sin fecha de término" como "dura un día"; al guardar desde la interfaz, las 39 correctivas
+  de la parada que no tenían término pasaron de 4 días a 1. Corregido y repuesto con
+  `qa/restaurar_dias_parada.py`.
+- 100 filas en `works4cdp_assayspsi` traídas del analizador.
+- Guiones en `qa/`, todos idempotentes y con su `DELETE` de reversa anotado en la cabecera.
+
+### Pendiente
+1. **Nada de esto se verificó visualmente.** Pasan 213 pruebas de backend y 305 de frontend, y
+   compila, pero ninguna pantalla se vio renderizada.
+2. Las **39 correctivas de la parada siguen sin fecha de término**; el Gantt las muestra como
+   "abierta" aunque tengan los cuatro días. Ponerles el 20/11 las dejaría coherentes.
+3. Las **4 correctivas de junio** (ids 30-33) siguen sin programar a propósito. Ojo: si alguien las
+   edita y guarda, ahora se programan solas en la fecha de su reporte.
+4. **`corrective_task` no está en el `filterset` de `TaskPViewSet`**: `?corrective_task__isnull=false`
+   se ignora en silencio.
+5. El **error de la semana 53**: la fórmula asume 52 semanas por año y 2026 tiene 53, así que la
+   semana 3335 cae en 2026 y en 2027. Las 91 tareas del 28 al 31 de diciembre no se ven en ninguna
+   de las dos vistas.
+6. **Bug latente de los Courier, sin corregir:** `SamplingView.vue` manda `payload.user_id` y
+   `AssaySerializer` espera `user`, así que "ENVIADO POR" probablemente nunca se guardó.
+7. Los otros tres PSI no tienen IP configurada; la exportación a `.xlsx` del formato del PSI sigue
+   sin implementarse.
+
+---
+
+## 2026-11-30 — Turno de noche a ambos turnos, salvo el sistema Analizadores
+
+### Qué se pidió
+Las plantillas preventivas que están en turno de noche pasan a ambos turnos; las del **sistema
+Analizadores se quedan en noche**, porque esas tareas (muestreos, llenado de data, backups del OCL)
+son propias del turno nocturno.
+
+### Dónde vive el turno: cuatro columnas, y solo una son "las tareas"
+| Columna | Qué es | ¿Se tocó? |
+|---|---|---|
+| `works4cdp_task.turn` | turno de la plantilla preventiva | **sí** |
+| `works4cdp_correctivetask.turno` | turno de la correctiva | no |
+| `works4cdp_calendar.turn` | turno de la **cuadrilla**: quién trabaja ese día | no |
+| `works4cdp_assayspsi.turn` | turno en que se hizo el granulométrico | no |
+
+Las correctivas quedaron afuera a propósito: son el parte de un incidente puntual, no una
+planificación, y cambiarles el turno a posteriori reescribe un hecho. Son 4 en `'B'` y 3 en `'N'`.
+El calendario de cuadrillas tampoco se toca: ahí la letra decide **personal**, no trabajo.
+
+### El dato que decidió el diseño: el turno no está congelado en la orden
+`works4cdp_taskp` **no tiene columna de turno**. `WeeklyTaskView` lo resuelve al vuelo con
+`Coalesce('task__turn', 'corrective_task__turno', Value('C'))` (`views.py:755`). Consecuencia: este
+cambio reescribe el turno que se muestra en **todas** las órdenes de esas plantillas, incluidas las
+ya reportadas como realizadas. No hay forma de que rija solo hacia adelante sin agregarle la columna
+a TaskP.
+
+### Alcance medido (`qa/probe_turno_noche.sql`, solo lectura)
+- Sistema exceptuado: **id 5, "Analizadores"** — 8 equipos, 144 tareas. Es el único que califica.
+- Turnos antes: `B` 308 · `A` 91 · `AB` 51 · NULL 16 (total 466).
+- **No existe ni un `N` ni un `DN` en esta tabla**, así que el único cambio es `B → AB`, que además
+  es la notación que entiende el selector de `TaskFormModal`.
+- **Se cambian 278**: DCS 275 y Redes 3. **Se quedan 30** de Analizadores.
+- Tareas de noche sin equipo (y por lo tanto sin sistema): **0**.
+
+### Las dos notaciones ya estaban soportadas
+No hizo falta tocar ni una línea de código: la vista semanal (`WeeklyTasksView.vue:360-367` y
+`:388-392`) y el calendario mensual (`MonthlyCalendarView.vue:423-438`) ya cuentan `AB` **y** `DN` en
+"Actividades Turno AB", y `B`, `N` o cualquier texto con "NOCHE" como noche. La etiqueta traduce
+`A→D`, `B→N`, `AB→DN`.
+
+### El guion
+`qa/cambiar_turno_noche_a_ambos.py`. Corre **en seco por defecto** y solo escribe con `APLICAR=1`:
+
+    docker exec -i django_backend python manage.py shell < qa/cambiar_turno_noche_a_ambos.py
+    docker exec -i -e APLICAR=1 django_backend python manage.py shell < qa/cambiar_turno_noche_a_ambos.py
+
+- Es idempotente: una plantilla que ya está en `AB` no entra en la selección.
+- La excepción se evalúa por nombre de sistema (`'analiz'`), no por id, para que se lea solo.
+- Una tarea de noche sin equipo asignado **no se toca** y se informa: sin sistema no se puede saber
+  si es de Analizadores.
+- Antes de escribir arma el **`UPDATE` de reversa con los ids que efectivamente tocó**, y lo imprime
+  al final. Hay que usar ese: revertir todos los `AB` a ciegas pisaría las **51 plantillas que ya
+  estaban en ambos turnos** desde antes.
+
+### Efecto esperado en pantalla
+En `/weeklytasks`, la fila "Actividades de Noche" baja y "Actividades Turno AB" sube en la misma
+cantidad; la columna Turno pasa de `N` a `DN`.
+
+### Pendiente
+1. **Confirmar la salida de la corrida real**: no se revisó en esta sesión. Lo que tiene que decir es
+   `siguen en noche: 30 (fuera del sistema Analizadores deberían ser 0, son 0)` y, después del
+   cambio, `B` 30 · `AB` 329 · `A` 91 · NULL 16.
+2. **`TaskFormModal` solo conoce `A` / `B` / `AB`** (`:302-315`). Una plantilla en `N` o `DN` abre el
+   modal sin ninguna opción marcada. Hoy no hay ninguna en esa notación, así que no molesta, pero el
+   defecto existe desde antes de este cambio.
+3. **Queda sin verificar quién más lee `Task.turn`.** Si algo genera las órdenes de TaskP a partir de
+   la letra, pasar 278 plantillas a `AB` podría duplicar órdenes en la próxima generación. El cambio
+   en sí no crea ni borra ninguna orden.
